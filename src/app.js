@@ -1,0 +1,535 @@
+'use strict';
+const path = require('node:path');
+const express = require('express');
+const auth = require('./auth');
+const inv = require('./inventory');
+const excel = require('./excel');
+const labels = require('./labels');
+
+const LOCATION_TYPES = ['ruimte', 'stelling', 'plank', 'palletbox', 'kast', 'vak', 'overig'];
+
+function createApp(db) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 'loopback');
+  app.use(express.json({ limit: '2mb' }));
+  app.use(auth.loadUser(db));
+
+  const r = express.Router();
+  const lezer = auth.requireRole('lezer');
+  const gebruiker = auth.requireRole('gebruiker');
+  const beheerder = auth.requireRole('beheerder');
+  const admin = auth.requireRole('admin');
+  const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  const str = (v, max = 500) => String(v ?? '').trim().slice(0, max);
+  const idOrNull = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+
+  // ------------------------------------------------------------ inloggen
+  const userCount = () => db.prepare('SELECT COUNT(*) n FROM users').get().n;
+
+  r.get('/setup-status', (_req, res) => res.json({ needsSetup: userCount() === 0 }));
+
+  r.post('/setup', (req, res) => {
+    if (userCount() > 0) throw inv.bad('Er bestaat al een beheerder');
+    const username = str(req.body.username, 50);
+    const password = String(req.body.password || '');
+    if (!username || password.length < 8) throw inv.bad('Gebruikersnaam en een wachtwoord van minstens 8 tekens zijn nodig');
+    const id = Number(db.prepare("INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, 'admin')")
+      .run(username, str(req.body.displayName, 80) || username, auth.hashPassword(password)).lastInsertRowid);
+    const token = auth.createSession(db, id);
+    res.setHeader('Set-Cookie', auth.sessionCookie(token, req));
+    res.json({ ok: true });
+  });
+
+  const attempts = new Map();
+  r.post('/login', (req, res) => {
+    const key = req.ip;
+    const a = attempts.get(key) || { n: 0, until: 0 };
+    if (a.until > Date.now()) return res.status(429).json({ error: 'Te veel pogingen, wacht een minuut' });
+    const u = db.prepare('SELECT * FROM users WHERE username = ? AND active = 1').get(str(req.body.username, 50));
+    if (!u || !auth.verifyPassword(String(req.body.password || ''), u.password_hash)) {
+      a.n++;
+      if (a.n >= 8) { a.until = Date.now() + 60_000; a.n = 0; }
+      attempts.set(key, a);
+      return res.status(401).json({ error: 'Onjuiste gebruikersnaam of wachtwoord' });
+    }
+    attempts.delete(key);
+    const token = auth.createSession(db, u.id);
+    res.setHeader('Set-Cookie', auth.sessionCookie(token, req));
+    res.json({ ok: true });
+  });
+
+  r.post('/logout', (req, res) => {
+    if (req.sessionToken) db.prepare('DELETE FROM sessions WHERE token = ?').run(req.sessionToken);
+    res.setHeader('Set-Cookie', auth.clearCookie());
+    res.json({ ok: true });
+  });
+
+  r.get('/me', lezer, (req, res) => res.json(req.user));
+
+  r.post('/me/password', lezer, (req, res) => {
+    const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    if (!auth.verifyPassword(String(req.body.current || ''), u.password_hash)) throw inv.bad('Huidig wachtwoord klopt niet');
+    const pw = String(req.body.password || '');
+    if (pw.length < 8) throw inv.bad('Nieuw wachtwoord moet minstens 8 tekens zijn');
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(auth.hashPassword(pw), u.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, req.sessionToken);
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ gebruikers
+  r.get('/users', admin, (_req, res) => {
+    res.json(db.prepare('SELECT id, username, display_name, role, active, created_at FROM users ORDER BY username').all());
+  });
+
+  r.post('/users', admin, (req, res) => {
+    const username = str(req.body.username, 50);
+    const role = str(req.body.role);
+    const pw = String(req.body.password || '');
+    if (!username) throw inv.bad('Gebruikersnaam is verplicht');
+    if (!auth.ROLES.includes(role)) throw inv.bad('Ongeldige rol');
+    if (pw.length < 8) throw inv.bad('Wachtwoord moet minstens 8 tekens zijn');
+    if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw inv.bad('Gebruikersnaam bestaat al');
+    const id = db.prepare('INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)')
+      .run(username, str(req.body.displayName, 80) || username, auth.hashPassword(pw), role).lastInsertRowid;
+    res.json({ id: Number(id) });
+  });
+
+  r.put('/users/:id', admin, (req, res) => {
+    const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+    if (!u) throw inv.notFound('Gebruiker niet gevonden');
+    const role = req.body.role != null ? str(req.body.role) : u.role;
+    if (!auth.ROLES.includes(role)) throw inv.bad('Ongeldige rol');
+    const active = req.body.active != null ? (req.body.active ? 1 : 0) : u.active;
+    if (u.id === req.user.id && (role !== 'admin' || !active)) throw inv.bad('Je kunt je eigen beheerdersrechten niet intrekken');
+    db.prepare('UPDATE users SET display_name = ?, role = ?, active = ? WHERE id = ?')
+      .run(req.body.displayName != null ? str(req.body.displayName, 80) : u.display_name, role, active, u.id);
+    if (req.body.password) {
+      if (String(req.body.password).length < 8) throw inv.bad('Wachtwoord moet minstens 8 tekens zijn');
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(auth.hashPassword(String(req.body.password)), u.id);
+    }
+    if (!active || req.body.password) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ overzicht
+  r.get('/dashboard', lezer, (_req, res) => {
+    const paths = inv.locationPaths(db);
+    const counts = {
+      articles: db.prepare('SELECT COUNT(*) n FROM articles').get().n,
+      locations: db.prepare('SELECT COUNT(*) n FROM locations').get().n,
+      bulkUnits: db.prepare('SELECT COALESCE(SUM(quantity),0) n FROM stock').get().n,
+      serialsInStock: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'op_voorraad'").get().n,
+      serialsIssued: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven'").get().n,
+    };
+    const low = db.prepare(`SELECT * FROM (SELECT a.id, a.article_number, a.name, a.force_element, a.min_stock, ${inv.TOTAL_SQL} AS total
+      FROM articles a WHERE a.min_stock > 0) WHERE total < min_stock ORDER BY (total * 1.0 / min_stock), article_number LIMIT 100`).all();
+    const recent = movementsQuery({ limit: 15 }).map((m) => withPaths(m, paths));
+    res.json({ counts, low, recent });
+  });
+
+  // ------------------------------------------------------------ artikelen
+  r.get('/force-elements', lezer, (_req, res) => {
+    res.json(db.prepare("SELECT force_element AS name, COUNT(*) AS n FROM articles WHERE force_element != '' GROUP BY force_element ORDER BY force_element").all());
+  });
+
+  r.get('/articles', lezer, (req, res) => {
+    const where = [];
+    const params = [];
+    const q = str(req.query.q, 100);
+    if (q) {
+      where.push(`(a.article_number LIKE ? OR a.name LIKE ? OR a.code = ? OR a.force_element LIKE ?
+        OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.serial_number LIKE ?))`);
+      const like = `%${q.replace(/[%_]/g, (m) => '\\' + m)}%`;
+      params.push(like, like, q.toUpperCase(), like, like);
+    }
+    if (req.query.fe) { where.push('a.force_element = ?'); params.push(str(req.query.fe)); }
+    let sql = `SELECT a.*, ${inv.TOTAL_SQL} AS total,
+      (SELECT COUNT(*) FROM stock st WHERE st.article_id = a.id) + (SELECT COUNT(DISTINCT location_id) FROM serial_items s WHERE s.article_id = a.id AND s.status = 'op_voorraad') AS location_count
+      FROM articles a ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
+    sql = sql.replace(/LIKE \?/g, "LIKE ? ESCAPE '\\'");
+    if (req.query.low === '1') sql = `SELECT * FROM (${sql}) WHERE min_stock > 0 AND total < min_stock`;
+    const total = db.prepare(`SELECT COUNT(*) n FROM (${sql})`).get(...params).n;
+    const limit = Math.min(500, Number(req.query.limit) || 100);
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const rows = db.prepare(`SELECT * FROM (${sql}) ORDER BY article_number COLLATE NOCASE LIMIT ? OFFSET ?`).all(...params, limit, offset);
+    res.json({ total, rows });
+  });
+
+  function articleDetail(id) {
+    const a = db.prepare(`SELECT a.*, ${inv.TOTAL_SQL} AS total FROM articles a WHERE a.id = ?`).get(id);
+    if (!a) throw inv.notFound('Artikel niet gevonden');
+    const paths = inv.locationPaths(db);
+    a.stock = db.prepare('SELECT location_id, quantity FROM stock WHERE article_id = ?').all(a.id)
+      .map((s) => ({ ...s, location: paths.get(s.location_id) }))
+      .sort((x, y) => x.location.localeCompare(y.location, 'nl', { numeric: true }));
+    a.serials = db.prepare('SELECT * FROM serial_items WHERE article_id = ? ORDER BY status, serial_number').all(a.id)
+      .map((s) => ({ ...s, location: paths.get(s.location_id) || '' }));
+    if (a.serial_tracked) {
+      const per = new Map();
+      for (const s of a.serials) if (s.status === 'op_voorraad') per.set(s.location_id, (per.get(s.location_id) || 0) + 1);
+      a.stock = [...per].map(([lid, q]) => ({ location_id: lid, quantity: q, location: paths.get(lid) }))
+        .sort((x, y) => x.location.localeCompare(y.location, 'nl', { numeric: true }));
+    }
+    return a;
+  }
+
+  r.get('/articles/:id', lezer, (req, res) => res.json(articleDetail(req.params.id)));
+
+  function articleFields(body, existing = {}) {
+    const f = {
+      article_number: body.article_number != null ? str(body.article_number, 100) : existing.article_number,
+      name: body.name != null ? str(body.name, 300) : existing.name,
+      force_element: body.force_element != null ? str(body.force_element, 100) : existing.force_element ?? '',
+      description: body.description != null ? str(body.description, 2000) : existing.description ?? '',
+      unit: body.unit != null ? str(body.unit, 20) || 'st' : existing.unit ?? 'st',
+      min_stock: body.min_stock != null ? inv.int(body.min_stock || 0, 'Minimumvoorraad') : existing.min_stock ?? 0,
+      serial_tracked: body.serial_tracked != null ? (body.serial_tracked ? 1 : 0) : existing.serial_tracked ?? 0,
+    };
+    if (!f.article_number) throw inv.bad('Artikelnummer is verplicht');
+    if (!f.name) throw inv.bad('Benaming is verplicht');
+    return f;
+  }
+
+  r.post('/articles', beheerder, (req, res) => {
+    const f = articleFields(req.body);
+    if (db.prepare('SELECT 1 FROM articles WHERE article_number = ?').get(f.article_number)) throw inv.bad('Artikelnummer bestaat al');
+    const id = db.tx(() => {
+      const nid = Number(db.prepare(`INSERT INTO articles (article_number, name, force_element, description, unit, min_stock, serial_tracked)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(f.article_number, f.name, f.force_element, f.description, f.unit, f.min_stock, f.serial_tracked).lastInsertRowid);
+      db.assignCode('articles', nid);
+      return nid;
+    });
+    res.json({ id });
+  });
+
+  r.put('/articles/:id', beheerder, (req, res) => {
+    const a = inv.getArticle(db, req.params.id);
+    const f = articleFields(req.body, a);
+    const dup = db.prepare('SELECT id FROM articles WHERE article_number = ? AND id != ?').get(f.article_number, a.id);
+    if (dup) throw inv.bad('Artikelnummer bestaat al');
+    if (f.serial_tracked !== a.serial_tracked) {
+      const has = f.serial_tracked
+        ? db.prepare('SELECT COALESCE(SUM(quantity),0) n FROM stock WHERE article_id = ?').get(a.id).n
+        : db.prepare('SELECT COUNT(*) n FROM serial_items WHERE article_id = ?').get(a.id).n;
+      if (has) throw inv.bad(f.serial_tracked
+        ? 'Er ligt nog bulkvoorraad van dit artikel; geef die eerst uit of tel naar 0 voordat je serienummers aanzet'
+        : 'Dit artikel heeft al serienummers; je kunt het niet terugzetten naar bulk');
+    }
+    db.prepare(`UPDATE articles SET article_number = ?, name = ?, force_element = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
+      .run(f.article_number, f.name, f.force_element, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+    res.json({ ok: true });
+  });
+
+  r.delete('/articles/:id', admin, (req, res) => {
+    const a = articleDetail(req.params.id);
+    if (a.total > 0 || a.serials.some((s) => s.status === 'uitgegeven')) throw inv.bad('Dit artikel heeft nog voorraad of uitgegeven stuks');
+    db.prepare('DELETE FROM articles WHERE id = ?').run(a.id);
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ serienummers
+  r.get('/serials/:id', lezer, (req, res) => {
+    const s = inv.getSerial(db, req.params.id);
+    const paths = inv.locationPaths(db);
+    s.location = paths.get(s.location_id) || '';
+    s.article = db.prepare('SELECT id, code, article_number, name, force_element FROM articles WHERE id = ?').get(s.article_id);
+    res.json(s);
+  });
+
+  r.put('/serials/:id', beheerder, (req, res) => {
+    const s = inv.getSerial(db, req.params.id);
+    const sn = req.body.serial_number != null ? str(req.body.serial_number, 100) : s.serial_number;
+    if (!sn) throw inv.bad('Serienummer is leeg');
+    if (db.prepare('SELECT 1 FROM serial_items WHERE article_id = ? AND serial_number = ? AND id != ?').get(s.article_id, sn, s.id)) {
+      throw inv.bad('Dit serienummer bestaat al bij dit artikel');
+    }
+    db.prepare('UPDATE serial_items SET serial_number = ?, notes = ? WHERE id = ?')
+      .run(sn, req.body.notes != null ? str(req.body.notes, 1000) : s.notes, s.id);
+    res.json({ ok: true });
+  });
+
+  r.post('/serials/:id/writeoff', beheerder, (req, res) => {
+    res.json(inv.writeOffSerial(db, { serialItemId: Number(req.params.id), note: str(req.body.note), userId: req.user.id }));
+  });
+
+  // ------------------------------------------------------------ locaties
+  r.get('/locations', lezer, (_req, res) => {
+    const paths = inv.locationPaths(db);
+    const rows = db.prepare(`SELECT l.*,
+      (SELECT COUNT(*) FROM stock st WHERE st.location_id = l.id) AS bulk_lines,
+      (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.location_id = l.id) AS bulk_units,
+      (SELECT COUNT(*) FROM serial_items s WHERE s.location_id = l.id AND s.status = 'op_voorraad') AS serial_count,
+      (SELECT COUNT(*) FROM locations c WHERE c.parent_id = l.id) AS child_count
+      FROM locations l`).all().map((l) => ({ ...l, path: paths.get(l.id) }));
+    rows.sort((a, b) => a.path.localeCompare(b.path, 'nl', { numeric: true }));
+    res.json({ types: LOCATION_TYPES, rows });
+  });
+
+  function locationDetail(id, recursive) {
+    const l = inv.getLocation(db, id);
+    const paths = inv.locationPaths(db);
+    l.path = paths.get(l.id);
+    l.children = db.prepare('SELECT id, code, name, type FROM locations WHERE parent_id = ?').all(l.id)
+      .sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+    const ids = recursive ? inv.descendantIds(db, l.id) : [l.id];
+    const ph = ids.map(() => '?').join(',');
+    l.bulk = db.prepare(`SELECT st.location_id, st.quantity, a.id AS article_id, a.article_number, a.name, a.force_element, a.unit
+      FROM stock st JOIN articles a ON a.id = st.article_id WHERE st.location_id IN (${ph}) ORDER BY a.article_number`).all(...ids)
+      .map((x) => ({ ...x, location: paths.get(x.location_id) }));
+    l.serials = db.prepare(`SELECT s.id, s.code, s.serial_number, s.location_id, a.id AS article_id, a.article_number, a.name, a.force_element
+      FROM serial_items s JOIN articles a ON a.id = s.article_id
+      WHERE s.location_id IN (${ph}) AND s.status = 'op_voorraad' ORDER BY a.article_number, s.serial_number`).all(...ids)
+      .map((x) => ({ ...x, location: paths.get(x.location_id) }));
+    return l;
+  }
+
+  r.get('/locations/:id', lezer, (req, res) => res.json(locationDetail(req.params.id, req.query.recursive === '1')));
+
+  function checkParent(parentId, selfId) {
+    if (parentId == null) return;
+    inv.getLocation(db, parentId);
+    if (selfId != null && inv.descendantIds(db, selfId).includes(Number(parentId))) {
+      throw inv.bad('Een locatie kan niet onder zichzelf of een eigen sublocatie hangen');
+    }
+  }
+
+  r.post('/locations', beheerder, (req, res) => {
+    const name = str(req.body.name, 120);
+    if (!name) throw inv.bad('Naam is verplicht');
+    const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
+    const parent = idOrNull(req.body.parent_id);
+    checkParent(parent);
+    if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ?').get(name, parent)) {
+      throw inv.bad('Er bestaat hier al een locatie met die naam');
+    }
+    const id = db.tx(() => {
+      const nid = Number(db.prepare('INSERT INTO locations (name, type, parent_id, notes) VALUES (?, ?, ?, ?)')
+        .run(name, type, parent, str(req.body.notes, 1000)).lastInsertRowid);
+      db.assignCode('locations', nid);
+      return nid;
+    });
+    res.json({ id });
+  });
+
+  // Meerdere sublocaties tegelijk, bijv. "Plank 1" t/m "Plank 6".
+  r.post('/locations/bulk', beheerder, (req, res) => {
+    const prefix = str(req.body.prefix, 100);
+    const from = inv.int(req.body.from, 'Van', { min: 0 });
+    const to = inv.int(req.body.to, 'Tot', { min: 0 });
+    if (!prefix) throw inv.bad('Naam is verplicht');
+    if (to < from || to - from > 199) throw inv.bad('Kies een reeks van maximaal 200');
+    const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
+    const parent = idOrNull(req.body.parent_id);
+    checkParent(parent);
+    const ids = db.tx(() => {
+      const out = [];
+      for (let i = from; i <= to; i++) {
+        const name = `${prefix} ${i}`;
+        if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ?').get(name, parent)) continue;
+        const nid = Number(db.prepare('INSERT INTO locations (name, type, parent_id) VALUES (?, ?, ?)').run(name, type, parent).lastInsertRowid);
+        db.assignCode('locations', nid);
+        out.push(nid);
+      }
+      return out;
+    });
+    res.json({ ids });
+  });
+
+  r.put('/locations/:id', beheerder, (req, res) => {
+    const l = inv.getLocation(db, req.params.id);
+    const name = req.body.name != null ? str(req.body.name, 120) : l.name;
+    if (!name) throw inv.bad('Naam is verplicht');
+    const type = req.body.type != null ? (LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig') : l.type;
+    const parent = req.body.parent_id !== undefined ? idOrNull(req.body.parent_id) : l.parent_id;
+    checkParent(parent, l.id);
+    if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ? AND id != ?').get(name, parent, l.id)) {
+      throw inv.bad('Er bestaat hier al een locatie met die naam');
+    }
+    db.prepare('UPDATE locations SET name = ?, type = ?, parent_id = ?, notes = ? WHERE id = ?')
+      .run(name, type, parent, req.body.notes != null ? str(req.body.notes, 1000) : l.notes, l.id);
+    res.json({ ok: true });
+  });
+
+  r.delete('/locations/:id', beheerder, (req, res) => {
+    const l = locationDetail(req.params.id, false);
+    if (l.children.length) throw inv.bad('Deze locatie heeft nog sublocaties');
+    if (l.bulk.length || l.serials.length) throw inv.bad('Op deze locatie ligt nog voorraad');
+    db.tx(() => {
+      db.prepare('UPDATE serial_items SET location_id = NULL WHERE location_id = ?').run(l.id);
+      db.prepare('DELETE FROM locations WHERE id = ?').run(l.id);
+    });
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ scannen
+  r.get('/scan/:code', lezer, (req, res) => {
+    const hit = inv.resolveCode(db, req.params.code);
+    if (hit.type === 'article') return res.json({ type: 'article', article: articleDetail(hit.id) });
+    if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, false) });
+    if (hit.type === 'serial') {
+      const s = inv.getSerial(db, hit.id);
+      return res.json({ type: 'serial', serialId: s.id, article: articleDetail(s.article_id) });
+    }
+    // Zelfde serienummer bij meerdere artikelen
+    const paths = inv.locationPaths(db);
+    const list = hit.ids.map((id) => {
+      const s = inv.getSerial(db, id);
+      const a = db.prepare('SELECT article_number, name FROM articles WHERE id = ?').get(s.article_id);
+      return { ...s, ...a, location: paths.get(s.location_id) || '' };
+    });
+    res.json({ type: 'serial_multiple', serials: list });
+  });
+
+  // ------------------------------------------------------------ mutaties
+  const body = (req) => ({
+    articleId: idOrNull(req.body.articleId),
+    serialItemId: idOrNull(req.body.serialItemId),
+    locationId: idOrNull(req.body.locationId),
+    fromLocationId: idOrNull(req.body.fromLocationId),
+    toLocationId: idOrNull(req.body.toLocationId),
+    quantity: req.body.quantity,
+    countedQuantity: req.body.countedQuantity,
+    serials: Array.isArray(req.body.serials) ? req.body.serials : excel.splitSerials(req.body.serials),
+    issuedTo: str(req.body.issuedTo, 120),
+    note: str(req.body.note, 500),
+    userId: req.user.id,
+  });
+  r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
+  r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
+  r.post('/actions/issue', gebruiker, (req, res) => res.json(inv.issue(db, body(req))));
+  r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
+
+  // ------------------------------------------------------------ historie
+  function movementsQuery({ article, location, type, user, limit = 100, offset = 0 }) {
+    const where = [];
+    const params = [];
+    if (article) { where.push('m.article_id = ?'); params.push(Number(article)); }
+    if (location) {
+      const ids = inv.descendantIds(db, Number(location));
+      const ph = ids.map(() => '?').join(',');
+      where.push(`(m.from_location_id IN (${ph}) OR m.to_location_id IN (${ph}))`);
+      params.push(...ids, ...ids);
+    }
+    if (type) { where.push('m.type = ?'); params.push(String(type)); }
+    if (user) { where.push('m.user_id = ?'); params.push(Number(user)); }
+    return db.prepare(`SELECT m.*, a.article_number, a.name AS article_name, s.serial_number, u.username
+      FROM movements m LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN serial_items s ON s.id = m.serial_item_id
+      LEFT JOIN users u ON u.id = m.user_id ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY m.id DESC LIMIT ? OFFSET ?`).all(...params, Math.min(500, Number(limit) || 100), Math.max(0, Number(offset) || 0));
+  }
+  const withPaths = (m, paths) => ({ ...m, from: paths.get(m.from_location_id) || '', to: paths.get(m.to_location_id) || '' });
+
+  r.get('/movements', lezer, (req, res) => {
+    const paths = inv.locationPaths(db);
+    res.json(movementsQuery(req.query).map((m) => withPaths(m, paths)));
+  });
+
+  // ------------------------------------------------------------ Excel
+  const rawXlsx = express.raw({ type: () => true, limit: '20mb' });
+  r.post('/import', beheerder, rawXlsx, wrap(async (req, res) => {
+    if (!req.body?.length) throw inv.bad('Geen bestand ontvangen');
+    const parsed = await excel.parseWorkbook(req.body);
+    const result = excel.applyImport(db, parsed.rows, {
+      dryRun: req.query.commit !== '1',
+      userId: req.user.id,
+      defaultLocationId: req.query.location ? Number(req.query.location) : null,
+    });
+    res.json({ sheet: parsed.sheet, columns: parsed.columns, ...result });
+  }));
+
+  const sendXlsx = (res, buf, name) => {
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.send(Buffer.from(buf));
+  };
+  r.get('/import/template', lezer, wrap(async (_req, res) => sendXlsx(res, await excel.templateWorkbook(), 'import-voorbeeld.xlsx')));
+  r.get('/export', lezer, wrap(async (req, res) => {
+    const buf = await excel.exportWorkbook(db, { includeHistory: req.query.history !== '0' });
+    sendXlsx(res, buf, `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }));
+
+  // Volledige back-up van de database downloaden (admin)
+  r.get('/backup', admin, (_req, res) => {
+    const os = require('node:os');
+    const fs = require('node:fs');
+    const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wms-')), 'backup.db');
+    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    res.download(tmp, `warehouse-backup-${new Date().toISOString().slice(0, 10)}.db`, () => {
+      fs.rm(path.dirname(tmp), { recursive: true, force: true }, () => {});
+    });
+  });
+
+  // ------------------------------------------------------------ labels
+  r.get('/labels/formats', lezer, (_req, res) => {
+    res.json(Object.entries(labels.SHEETS).map(([id, s]) => ({ id, name: s.name })).concat([{ id: 'roll', name: 'Labelprinter: 1 label per pagina (eigen maat)' }]));
+  });
+
+  r.get('/labels', lezer, (req, res) => {
+    const type = req.query.type;
+    const idList = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
+    const paths = inv.locationPaths(db);
+    let items = [];
+    const ph = () => idList.map(() => '?').join(',');
+    if (type === 'articles') {
+      let rows;
+      if (req.query.all === '1') {
+        rows = req.query.fe
+          ? db.prepare('SELECT * FROM articles WHERE force_element = ? ORDER BY article_number').all(String(req.query.fe))
+          : db.prepare('SELECT * FROM articles ORDER BY article_number').all();
+      } else {
+        rows = idList.length ? db.prepare(`SELECT * FROM articles WHERE id IN (${ph()}) ORDER BY article_number`).all(...idList) : [];
+      }
+      items = rows.map((a) => ({ code: a.code, title: a.article_number, subtitle: a.name, extra: a.force_element }));
+    } else if (type === 'locations') {
+      let ids = idList;
+      if (req.query.tree) ids = inv.descendantIds(db, Number(req.query.tree));
+      if (req.query.all === '1') ids = db.prepare('SELECT id FROM locations').all().map((r) => r.id);
+      const rows = ids.length ? db.prepare(`SELECT * FROM locations WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids) : [];
+      rows.sort((a, b) => paths.get(a.id).localeCompare(paths.get(b.id), 'nl', { numeric: true }));
+      items = rows.map((l) => {
+        const p = paths.get(l.id);
+        const parent = p.includes(' › ') ? p.slice(0, p.lastIndexOf(' › ')) : '';
+        return { code: l.code, title: l.name, subtitle: parent, extra: l.type };
+      });
+    } else if (type === 'serials') {
+      let rows;
+      if (req.query.article) {
+        rows = db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.article_id = ? AND s.status != 'afgeschreven' ORDER BY s.serial_number").all(Number(req.query.article));
+      } else {
+        rows = idList.length ? db.prepare(`SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.id IN (${ph()}) ORDER BY a.article_number, s.serial_number`).all(...idList) : [];
+      }
+      items = rows.map((s) => ({ code: s.code, title: `SN ${s.serial_number}`, subtitle: s.name, extra: s.article_number }));
+    } else {
+      throw inv.bad('Onbekend labeltype');
+    }
+    if (!items.length) throw inv.bad('Geen labels geselecteerd');
+    if (items.length > 5000) throw inv.bad('Maximaal 5000 labels per keer');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="labels-${type}.pdf"`);
+    labels.buildPdf(items, {
+      format: req.query.format, width: req.query.width, height: req.query.height,
+      skip: req.query.skip, copies: req.query.copies, border: req.query.border === '1',
+    }).pipe(res);
+  });
+
+  app.use('/api', r);
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'Niet gevonden' }));
+
+  // ------------------------------------------------------------ frontend
+  app.use('/vendor/html5-qrcode.min.js', (_req, res) =>
+    res.sendFile(require.resolve('html5-qrcode/html5-qrcode.min.js')));
+  app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html', maxAge: '1h' }));
+  app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
+
+  // Foutafhandeling
+  app.use((err, _req, res, _next) => {
+    const status = err.status || (err.type === 'entity.too.large' ? 413 : 500);
+    if (status >= 500) console.error(err);
+    res.status(status).json({ error: status >= 500 ? 'Er ging iets mis op de server' : err.message });
+  });
+
+  return app;
+}
+
+module.exports = { createApp, LOCATION_TYPES };

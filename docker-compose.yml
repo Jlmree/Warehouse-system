@@ -1,0 +1,14 @@
+services:
+  warehouse:
+    build: .
+    container_name: warehouse
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # http  (pc's in het netwerk)
+      - "8443:8443"   # https (nodig voor de camera op de telefoon)
+    environment:
+      TZ: Europe/Amsterdam
+      # Het IP-adres of de naam van je server, voor het HTTPS-certificaat (komma-gescheiden)
+      TLS_HOSTS: "192.168.1.50,warehouse.local"
+    volumes:
+      - ./data:/data   # database, certificaat en back-ups staan hier
