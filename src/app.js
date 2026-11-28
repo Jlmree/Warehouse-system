@@ -367,7 +367,7 @@ function createApp(db) {
   r.get('/scan/:code', lezer, (req, res) => {
     const hit = inv.resolveCode(db, req.params.code);
     if (hit.type === 'article') return res.json({ type: 'article', article: articleDetail(hit.id) });
-    if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, false) });
+    if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, true) });
     if (hit.type === 'serial') {
       const s = inv.getSerial(db, hit.id);
       return res.json({ type: 'serial', serialId: s.id, article: articleDetail(s.article_id) });

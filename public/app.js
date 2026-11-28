@@ -509,23 +509,26 @@ route(/^#\/scan$/, async () => {
 
   function drawLocation() {
     const l = flow.location;
+    const total = l.bulk.reduce((n, b) => n + b.quantity, 0) + l.serials.length;
     panel.append(h('div', { class: 'card' },
-      h('div', { style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
+      h('div', { class: 'row' }, h('div', { class: 'grow', style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`), h('b', `${total} st`)),
       h('div', { class: 'muted small' }, l.path, ' · ', h('span', { class: 'mono' }, l.code)),
       l.bulk.length || l.serials.length ? h('div', { class: 'list', style: 'margin:8px -14px -14px' },
-        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number)), h('div', { class: 'q' }, b.quantity),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id) }, 'Kies') : null)),
-        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`)), h('div', { class: 'q' }, '1'),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id) }, 'Kies') : null)))
+        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, b.location_id !== l.id ? ` · 📍 ${b.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, b.quantity),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id, null, b.location_id) }, 'Kies') : null)),
+        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`, s.location_id !== l.id ? ` · 📍 ${s.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, '1'),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id, s.location_id) }, 'Kies') : null)))
         : h('p', { class: 'muted' }, 'Deze locatie is leeg.')));
     panel.append(h('p', { class: 'hint' }, 'Scan een artikel om het hier te ontvangen, of kies een artikel hierboven.'),
       h('div', { class: 'row' }, h('a', { class: 'btn', href: `#/locatie/${l.id}` }, 'Locatie openen'), h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
     flow.expect = 'start';
   }
 
-  async function pickArticleFromLocation(articleId, serialId) {
+  async function pickArticleFromLocation(articleId, serialId, locId) {
     const a = (await GET(`/articles/${articleId}`));
-    const loc = flow.location;
+    const loc = locId && locId !== flow.location.id
+      ? { id: locId, path: (allLocations || []).find((x) => x.id === locId)?.path || flow.location.path }
+      : flow.location;
     reset();
     flow.stage = 'article'; flow.article = a; flow.serialId = serialId || null; flow.presetLocation = loc;
     draw();
