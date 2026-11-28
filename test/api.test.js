@@ -71,6 +71,9 @@ test('volledige flow', async (t) => {
   assert.strictEqual((await call('GET', '/api/articles')).data.total, 0, 'voorbeeld schrijft niets weg');
   const done = (await call('POST', '/api/import?commit=1', xlsx)).data;
   assert.strictEqual(done.dryRun, false);
+  const again = (await call('POST', '/api/import', xlsx)).data;
+  assert.strictEqual(again.stats.existingAdded, 1, 'waarschuwing bij opnieuw importeren van bulkartikel');
+  assert.ok(again.warnings.some((w) => w.message.includes('opgeteld')));
   const arts = (await call('GET', '/api/articles')).data.rows;
   assert.strictEqual(arts.length, 2);
   const kabel = arts.find((a) => a.article_number === '100-1');

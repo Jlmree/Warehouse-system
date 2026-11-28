@@ -107,7 +107,7 @@ function guessType(name) {
 function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId = null } = {}) {
   const stats = {
     rows: rows.length, articlesCreated: 0, articlesUpdated: 0, serialsCreated: 0,
-    quantityAdded: 0, locationsCreated: 0, skipped: 0,
+    quantityAdded: 0, locationsCreated: 0, skipped: 0, existingAdded: 0,
   };
   const warnings = [];
   const warn = (row, msg) => { if (warnings.length < 200) warnings.push({ row, message: msg }); };
@@ -122,6 +122,8 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
     groups.get(key).rows.push(r);
   }
 
+  const existedBefore = new Set();
+  const warnedAdd = new Set();
   db.exec('BEGIN IMMEDIATE');
   try {
     let fallbackLoc = defaultLocationId;
@@ -153,6 +155,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       if (names.size > 1) warn(grp[0].row, `Artikel ${nr} heeft verschillende benamingen; "${name}" gebruikt`);
 
       let art = db.prepare('SELECT * FROM articles WHERE article_number = ?').get(nr);
+      if (art) existedBefore.add(art.id);
       if (!art) {
         if (!name) warn(grp[0].row, `Artikel ${nr} heeft geen benaming`);
         const r = db.prepare(`INSERT INTO articles (article_number, name, force_element, min_stock, unit, serial_tracked)
@@ -201,6 +204,11 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
             if (!Number.isFinite(qty) || qty < 0) { stats.skipped++; warn(r.row, `Ongeldig aantal "${r.quantity}"; overgeslagen`); continue; }
           }
           if (qty === 0) continue;
+          if (existedBefore.has(art.id) && !warnedAdd.has(art.id)) {
+            warnedAdd.add(art.id);
+            stats.existingAdded++;
+            warn(r.row, `Artikel ${nr} bestond al; de aantallen uit het bestand worden opgeteld bij de huidige voorraad`);
+          }
           inv.setStock(db, art.id, loc, inv.stockQty(db, art.id, loc) + qty);
           inv.logMovement(db, { userId, type: 'import', articleId: art.id, toLocationId: loc, quantity: qty, note: `Excel-import rij ${r.row}` });
           stats.quantityAdded += qty;

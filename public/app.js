@@ -11,7 +11,7 @@ const main = () => $('#main');
 /** Maak een DOM-element: h('div', {class: 'x', onclick: fn}, 'tekst', kind, ...) */
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
-  if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
+  if (attrs != null && attrs !== false && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
@@ -37,6 +37,7 @@ function put(el, ...kids) {
 }
 
 async function api(method, url, body, opts = {}) {
+  if (url === '/login') opts = { ...opts, allow401: true };
   const init = { method, headers: {} };
   if (body instanceof Blob || body instanceof ArrayBuffer) { init.body = body; init.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { init.body = JSON.stringify(body); init.headers['Content-Type'] = 'application/json'; }
@@ -113,13 +114,23 @@ function dialog(title, body, buttons) {
   if (!d.open) d.showModal();
   return d;
 }
-const closeDialog = () => { const d = $('#dialog'); if (d.open) d.close(); };
+const closeDialog = () => { const d = $('#dialog'); if (d.open) d.close(); d.replaceChildren(); };
 
 function confirmDialog(title, text, okText = 'OK') {
   return new Promise((resolve) => {
-    const done = (v) => { closeDialog(); resolve(v); };
+    const d = $('#dialog');
+    let settled = false;
+    // Een 'close' van een vorig venster komt pas later binnen; alleen echt sluiten telt.
+    const onClose = () => { if (!d.open) done(false); };
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      d.removeEventListener('close', onClose);
+      closeDialog();
+      resolve(v);
+    };
     dialog(title, h('p', text), [h('button', { onclick: () => done(false) }, 'Annuleren'), h('button', { class: 'primary', onclick: () => done(true) }, okText)]);
-    $('#dialog').addEventListener('close', () => resolve(false), { once: true });
+    d.addEventListener('close', onClose);
   });
 }
 
@@ -303,7 +314,20 @@ function renderNav() {
   $('#me').textContent = `👤 ${state.user.display_name || state.user.username}`;
 }
 
+// Eén weergave tegelijk; wie tijdens het laden wegklikt, krijgt daarna de nieuwste pagina.
+let rendering = false;
+let renderAgain = false;
 async function render() {
+  if (rendering) { renderAgain = true; return; }
+  rendering = true;
+  try {
+    do { renderAgain = false; await renderOnce(); } while (renderAgain);
+  } finally {
+    rendering = false;
+  }
+}
+
+async function renderOnce() {
   const hash = curHash();
   if (!hash.startsWith('#/scan')) scanner.stop();
   closeDialog();
@@ -486,6 +510,11 @@ route(/^#\/scan$/, async () => {
       return;
     }
     if (flow.stage === 'location') return drawLocation();
+    if (flow.presetLocation && flow.article) {
+      panel.append(h('div', { class: 'notice ok small row' },
+        h('span', { class: 'grow' }, `📍 Je werkt op ${flow.presetLocation.path}. Die locatie wordt voorgesteld bij de volgende actie.`),
+        h('button', { class: 'link', onclick: () => { flow.presetLocation = null; draw(); } }, 'Loslaten')));
+    }
     if (flow.article) panel.append(articleCard(flow.article));
     if (!flow.action) {
       flow.expect = 'start';
@@ -668,10 +697,10 @@ route(/^#\/scan$/, async () => {
         else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
       } else if (act === 'telling') {
         const r = await POST('/actions/count', { ...base, locationId: flow.to.id, countedQuantity: +flow.qty });
-        if (r.difference !== 0) toast(`Verschil ${r.difference > 0 ? '+' : ''}${r.difference} verwerkt`, 'ok');
+        flow.countMsg = r.difference === 0 ? 'Telling klopt' : `Telling opgeslagen, verschil ${r.difference > 0 ? '+' : ''}${r.difference}`;
       }
       feedback(true);
-      const msg = `${MOVE_LABEL[act]} opgeslagen`;
+      const msg = flow.countMsg || `${MOVE_LABEL[act]} opgeslagen`;
       const fresh = await GET(`/articles/${a.id}`);
       const keepLoc = flow.presetLocation;
       reset(msg);
@@ -1050,6 +1079,7 @@ route(/^#\/import$/, async () => {
     put(out, h('div', { class: `card ${r.dryRun ? '' : ''}` },
       h('h2', { style: 'margin-top:0' }, r.dryRun ? 'Voorbeeld (nog niets opgeslagen)' : '✅ Import voltooid'),
       h('p', { class: 'small muted' }, `Tabblad "${r.sheet}", herkende kolommen: ${r.columns.join(', ')}`),
+      s.existingAdded ? h('div', { class: 'notice' }, `Let op: ${s.existingAdded} artikel${s.existingAdded === 1 ? '' : 'en'} bestond${s.existingAdded === 1 ? '' : 'en'} al. De aantallen uit het bestand worden opgeteld bij de huidige voorraad. Importeer hetzelfde bestand dus niet twee keer.`) : null,
       h('table', h('tbody',
         h('tr', h('td', 'Rijen gelezen'), h('td', { class: 'right' }, s.rows)),
         h('tr', h('td', 'Nieuwe artikelen'), h('td', { class: 'right' }, s.articlesCreated)),
