@@ -1,0 +1,1015 @@
+'use strict';
+/* Magazijnbeheer — frontend zonder build-stap. */
+
+// ================================================================ hulpfuncties
+const $ = (sel, root = document) => root.querySelector(sel);
+const main = () => $('#main');
+
+/** Maak een DOM-element: h('div', {class: 'x', onclick: fn}, 'tekst', kind, ...) */
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v;
+    else if (k in el && typeof v !== 'string') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  const add = (k) => {
+    if (k == null || k === false) return;
+    if (Array.isArray(k)) k.forEach(add);
+    else el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  };
+  kids.forEach(add);
+  return el;
+}
+
+/** Vervang de inhoud van een element; arrays en null worden netjes afgehandeld. */
+function put(el, ...kids) {
+  el.replaceChildren();
+  kids.flat(Infinity).forEach((k) => { if (k != null && k !== false) el.append(k instanceof Node ? k : String(k)); });
+  return el;
+}
+
+async function api(method, url, body, opts = {}) {
+  const init = { method, headers: {} };
+  if (body instanceof Blob || body instanceof ArrayBuffer) { init.body = body; init.headers['Content-Type'] = 'application/octet-stream'; }
+  else if (body !== undefined) { init.body = JSON.stringify(body); init.headers['Content-Type'] = 'application/json'; }
+  const r = await fetch('/api' + url, init);
+  let data = null;
+  try { data = await r.json(); } catch { /* geen json */ }
+  if (r.status === 401 && !opts.allow401) { state.user = null; go('#/login'); throw new Error('Niet ingelogd'); }
+  if (!r.ok) throw new Error(data?.error || `Fout ${r.status}`);
+  return data;
+}
+const GET = (u) => api('GET', u);
+const POST = (u, b) => api('POST', u, b ?? {});
+const PUT = (u, b) => api('PUT', u, b);
+const DEL = (u) => api('DELETE', u);
+
+let toastTimer;
+function toast(msg, kind = '') {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast ' + kind;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, kind === 'err' ? 5000 : 2800);
+}
+
+function feedback(ok = true) {
+  try { navigator.vibrate?.(ok ? 60 : [80, 60, 80]); } catch { /* geen trilfunctie */ }
+  try {
+    const ctx = feedback.ctx || (feedback.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    const o = ctx.createOscillator(); const g = ctx.createGain();
+    o.frequency.value = ok ? 1250 : 300; g.gain.value = 0.06;
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + (ok ? 0.08 : 0.25));
+  } catch { /* geen geluid */ }
+}
+
+const fmtDate = (s) => s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString('nl-NL', { dateStyle: 'short', timeStyle: 'short' }) : '';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('wms.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('wms.' + k, JSON.stringify(v)); } catch { /* geen opslag */ } },
+};
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const can = (role) => {
+  const order = ['lezer', 'gebruiker', 'beheerder', 'admin'];
+  return state.user && order.indexOf(state.user.role) >= order.indexOf(role);
+};
+const MOVE_LABEL = { ontvangst: 'Ontvangst', verplaatsing: 'Verplaatst', uitgifte: 'Uitgifte', telling: 'Telling', correctie: 'Correctie', import: 'Import', retour: 'Retour' };
+const ROLE_LABEL = { admin: 'Admin (alles)', beheerder: 'Beheerder (artikelen, locaties, import)', gebruiker: 'Gebruiker (scannen en mutaties)', lezer: 'Lezer (alleen kijken)' };
+const TYPE_ICON = { ruimte: '🏠', stelling: '🗄️', plank: '▤', palletbox: '📦', kast: '🚪', vak: '▫️', overig: '📍' };
+
+// ================================================================ dialoog
+function dialog(title, body, buttons) {
+  const d = $('#dialog');
+  put(d, h('div', { class: 'dh' }, title), h('div', { class: 'db' }, body), h('div', { class: 'df' }, buttons));
+  if (!d.open) d.showModal();
+  return d;
+}
+const closeDialog = () => { const d = $('#dialog'); if (d.open) d.close(); };
+
+function confirmDialog(title, text, okText = 'OK') {
+  return new Promise((resolve) => {
+    const done = (v) => { closeDialog(); resolve(v); };
+    dialog(title, h('p', text), [h('button', { onclick: () => done(false) }, 'Annuleren'), h('button', { class: 'primary', onclick: () => done(true) }, okText)]);
+    $('#dialog').addEventListener('close', () => resolve(false), { once: true });
+  });
+}
+
+/** Formulier in een dialoog. fields: [{name, label, type, value, options, required}] */
+function formDialog(title, fields, onSave, saveText = 'Opslaan') {
+  const inputs = {};
+  const body = h('div', { class: 'stack' }, fields.map((f) => {
+    let el;
+    if (f.type === 'select') {
+      el = h('select', { name: f.name }, f.options.map((o) => h('option', { value: o.value, selected: String(o.value) === String(f.value ?? '') }, o.label)));
+    } else if (f.type === 'checkbox') {
+      el = h('input', { type: 'checkbox', name: f.name, checked: !!f.value });
+      inputs[f.name] = el;
+      return h('label', { class: 'cb' }, el, f.label);
+    } else if (f.type === 'textarea') {
+      el = h('textarea', { name: f.name, placeholder: f.placeholder || '' }, f.value ?? '');
+    } else {
+      el = h('input', { name: f.name, type: f.type || 'text', value: f.value ?? '', placeholder: f.placeholder || '', required: f.required, min: f.min, inputmode: f.inputmode, autocomplete: f.autocomplete || 'off' });
+    }
+    inputs[f.name] = el;
+    return h('label', { class: 'f' }, h('span', f.label), el, f.hint ? h('div', { class: 'hint small' }, f.hint) : null);
+  }));
+  const err = h('div', { class: 'notice err', hidden: true });
+  body.append(err);
+  const save = async () => {
+    const vals = {};
+    for (const [k, el] of Object.entries(inputs)) vals[k] = el.type === 'checkbox' ? el.checked : el.value;
+    try { await onSave(vals); closeDialog(); } catch (e) { err.hidden = false; err.textContent = e.message; }
+  };
+  dialog(title, h('form', { onsubmit: (e) => { e.preventDefault(); save(); } }, body, h('button', { type: 'submit', hidden: true })),
+    [h('button', { onclick: closeDialog }, 'Annuleren'), h('button', { class: 'primary', onclick: save }, saveText)]);
+  setTimeout(() => Object.values(inputs)[0]?.focus(), 50);
+}
+
+// ================================================================ labels
+let labelFormats = null;
+async function labelDialog(type, query, count) {
+  labelFormats ||= await GET('/labels/formats');
+  const saved = store.get('labelopts', { format: 'a4-65', width: 50, height: 25, copies: 1, skip: 0, border: false });
+  const fmt = h('select', labelFormats.map((f) => h('option', { value: f.id, selected: f.id === saved.format }, f.name)));
+  const w = h('input', { type: 'number', value: saved.width, min: 15, max: 150, inputmode: 'numeric' });
+  const hh = h('input', { type: 'number', value: saved.height, min: 8, max: 150, inputmode: 'numeric' });
+  const skip = h('input', { type: 'number', value: 0, min: 0, inputmode: 'numeric' });
+  const copies = h('input', { type: 'number', value: saved.copies, min: 1, max: 50, inputmode: 'numeric' });
+  const border = h('input', { type: 'checkbox', checked: saved.border });
+  const rollBox = h('div', { class: 'formgrid' }, h('label', { class: 'f' }, h('span', 'Breedte (mm)'), w), h('label', { class: 'f' }, h('span', 'Hoogte (mm)'), hh));
+  const sheetBox = h('label', { class: 'f' }, h('span', 'Al gebruikte labels op het eerste vel overslaan'), skip);
+  const sync = () => { rollBox.hidden = fmt.value !== 'roll'; sheetBox.hidden = fmt.value === 'roll'; };
+  fmt.addEventListener('change', sync); sync();
+  const open = () => {
+    const o = { format: fmt.value, width: +w.value, height: +hh.value, copies: +copies.value || 1, border: border.checked };
+    store.set('labelopts', o);
+    const p = new URLSearchParams({ type, ...query, format: o.format, copies: o.copies, skip: skip.value || 0, width: o.width, height: o.height, border: o.border ? 1 : 0 });
+    window.open('/api/labels?' + p.toString(), '_blank');
+    closeDialog();
+  };
+  dialog(`QR-labels printen${count ? ` (${count})` : ''}`, h('div', { class: 'stack' },
+    h('label', { class: 'f' }, h('span', 'Formaat'), fmt), rollBox, sheetBox,
+    h('label', { class: 'f' }, h('span', 'Aantal kopieën per label'), copies),
+    h('label', { class: 'cb' }, border, 'Kaderlijnen tekenen (voor een proefprint op gewoon papier)'),
+    h('p', { class: 'hint' }, 'Print de PDF op 100% / "werkelijke grootte", niet "passend maken".')),
+  [h('button', { onclick: closeDialog }, 'Annuleren'), h('button', { class: 'primary', onclick: open }, 'PDF openen')]);
+}
+
+// ================================================================ camera / scanner
+const scanner = {
+  qr: null, running: false, onCode: null, last: '', lastAt: 0,
+  async start(elId, onCode) {
+    this.onCode = onCode;
+    if (this.running) return;
+    if (!window.Html5Qrcode) throw new Error('Scanner niet geladen');
+    this.qr = new Html5Qrcode(elId, { verbose: false });
+    await this.qr.start({ facingMode: 'environment' }, { fps: 10, qrbox: (w, hgt) => { const s = Math.floor(Math.min(w, hgt) * 0.7); return { width: s, height: s }; } },
+      (text) => {
+        const now = Date.now();
+        if (text === this.last && now - this.lastAt < 2500) return;
+        this.last = text; this.lastAt = now;
+        this.onCode?.(text);
+      }, () => {});
+    this.running = true;
+  },
+  async stop() {
+    if (this.qr && this.running) { try { await this.qr.stop(); this.qr.clear(); } catch { /* al gestopt */ } }
+    this.running = false; this.qr = null;
+  },
+  async scanFile(file) {
+    const tmpId = 'qr-file-tmp';
+    let el = document.getElementById(tmpId);
+    if (!el) { el = h('div', { id: tmpId, style: 'display:none' }); document.body.append(el); }
+    const q = new Html5Qrcode(tmpId, { verbose: false });
+    try { return await q.scanFile(file, false); } finally { try { q.clear(); } catch { /* */ } }
+  },
+};
+
+// Losse USB/Bluetooth-scanner: die "typt" snel en sluit af met Enter.
+// Buiten een invoerveld vangen we dat op en sturen het naar de scanpagina.
+(() => {
+  let buf = ''; let lastT = 0;
+  document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+    if ($('#dialog').open) return;
+    const now = performance.now();
+    if (now - lastT > 80) buf = '';
+    lastT = now;
+    if (e.key === 'Enter') {
+      if (buf.length >= 3) { e.preventDefault(); handleGlobalScan(buf); }
+      buf = '';
+    } else if (e.key.length === 1) buf += e.key;
+  });
+})();
+
+function handleGlobalScan(code) {
+  if (location.hash.startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
+  else { scanPage.pending = code; go('#/scan'); }
+}
+
+// ================================================================ router
+const state = { user: null };
+const routes = [];
+const route = (re, fn) => routes.push([re, fn]);
+const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+
+const NAV = [
+  { href: '#/', label: 'Overzicht', ic: '🏠' },
+  { href: '#/scan', label: 'Scannen', ic: '⌖', cls: 'scan' },
+  { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
+  { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
+  { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
+  { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
+  { href: '#/gebruikers', label: 'Gebruikers', ic: '👥', desktop: true, role: 'admin' },
+  { href: '#/meer', label: 'Meer', ic: '☰', mobile: true },
+];
+
+function renderNav() {
+  const cur = location.hash || '#/';
+  const active = (href) => (href === '#/' ? cur === '#/' || cur === '' : cur.startsWith(href)) ? 'active' : '';
+  const items = NAV.filter((n) => !n.role || can(n.role));
+  put($('#mainnav'), ...items.filter((n) => !n.mobile).map((n) => h('a', { href: n.href, class: active(n.href) }, n.label)));
+  put($('#bottomnav'), ...items.filter((n) => !n.desktop).map((n) =>
+    h('a', { href: n.href, class: `${n.cls || ''} ${active(n.href)}` }, h('span', { class: 'ic' }, n.ic), n.label)));
+  $('#me').textContent = `👤 ${state.user.display_name || state.user.username}`;
+}
+
+async function render() {
+  const hash = location.hash || '#/';
+  if (!hash.startsWith('#/scan')) scanner.stop();
+  closeDialog();
+  if (!state.user && hash !== '#/login') {
+    try { state.user = await api('GET', '/me', undefined, { allow401: true }); } catch { state.user = null; }
+    if (!state.user) return go('#/login');
+  }
+  const logged = !!state.user && hash !== '#/login';
+  $('#topbar').hidden = !logged; $('#bottomnav').hidden = !logged;
+  if (logged) renderNav();
+  for (const [re, fn] of routes) {
+    const m = hash.match(re);
+    if (m) {
+      try { await fn(...m.slice(1)); } catch (e) { if (e.message !== 'Niet ingelogd') put(main(), h('div', { class: 'notice err' }, e.message)); }
+      return;
+    }
+  }
+  put(main(), h('p', 'Pagina niet gevonden.'));
+}
+window.addEventListener('hashchange', render);
+window.addEventListener('DOMContentLoaded', render);
+
+// ================================================================ inloggen
+route(/^#\/login$/, async () => {
+  const { needsSetup } = await GET('/setup-status');
+  const user = h('input', { autocomplete: 'username', required: true, autocapitalize: 'none' });
+  const pass = h('input', { type: 'password', autocomplete: needsSetup ? 'new-password' : 'current-password', required: true });
+  const err = h('div', { class: 'notice err', hidden: true });
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      await POST(needsSetup ? '/setup' : '/login', { username: user.value, password: pass.value });
+      state.user = await GET('/me');
+      go(needsSetup ? '#/locaties' : '#/');
+    } catch (x) { err.hidden = false; err.textContent = x.message; }
+  };
+  put(main(), h('div', { class: 'login card' },
+    h('h1', needsSetup ? 'Welkom! Maak de eerste beheerder aan' : '📦 Magazijn — inloggen'),
+    needsSetup ? h('p', { class: 'muted' }, 'Dit account krijgt alle rechten. Daarna kun je andere gebruikers toevoegen.') : null,
+    h('form', { class: 'stack', onsubmit: submit },
+      h('label', { class: 'f' }, h('span', 'Gebruikersnaam'), user),
+      h('label', { class: 'f' }, h('span', needsSetup ? 'Wachtwoord (minstens 8 tekens)' : 'Wachtwoord'), pass),
+      err, h('button', { class: 'primary big', type: 'submit', style: 'width:100%' }, needsSetup ? 'Account aanmaken' : 'Inloggen'))));
+  user.focus();
+});
+
+// ================================================================ overzicht
+function movementLine(m, { showArticle = true } = {}) {
+  const where = m.type === 'verplaatsing' ? `${m.from} → ${m.to}` : (m.to || m.from || '');
+  const qty = m.type === 'telling' ? (m.quantity > 0 ? `+${m.quantity}` : String(m.quantity))
+    : m.type === 'uitgifte' ? `−${m.quantity}` : m.type === 'verplaatsing' ? String(m.quantity) : `+${m.quantity}`;
+  const kind = { uitgifte: 'warn', ontvangst: 'ok', retour: 'ok', import: 'ok', correctie: 'err' }[m.type] || '';
+  return h('a', { href: m.article_id ? `#/artikel/${m.article_id}` : '#/historie' },
+    h('div', { class: 'main' },
+      h('div', { class: 't' }, showArticle ? `${m.article_number || ''} ${m.article_name || ''}` : where || '—', m.serial_number ? h('span', { class: 'muted' }, ` · SN ${m.serial_number}`) : null),
+      h('div', { class: 's' }, h('span', { class: `badge ${kind}` }, MOVE_LABEL[m.type] || m.type), ' ', showArticle ? where : '', m.note ? ` · ${m.note}` : '', ` · ${m.username || '?'} · ${fmtDate(m.created_at)}`)),
+    h('div', { class: 'q' }, qty));
+}
+
+route(/^#\/?$/, async () => {
+  const d = await GET('/dashboard');
+  const c = d.counts;
+  put(main(), 
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overzicht'), h('a', { class: 'btn primary', href: '#/scan' }, '⌖ Scannen')),
+    h('div', { class: 'grid' },
+      h('a', { class: 'tile', href: '#/artikelen', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.articles), h('div', { class: 'l' }, 'artikelen')),
+      h('div', { class: 'tile' }, h('div', { class: 'n' }, c.bulkUnits + c.serialsInStock), h('div', { class: 'l' }, 'stuks op voorraad')),
+      h('div', { class: 'tile' }, h('div', { class: 'n' }, c.serialsIssued), h('div', { class: 'l' }, 'stuks met serienummer uitgegeven')),
+      h('a', { class: 'tile', href: '#/locaties', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.locations), h('div', { class: 'l' }, 'locaties'))),
+    h('h2', `Onder minimumvoorraad (${d.low.length})`),
+    d.low.length ? h('div', { class: 'card tight list' }, d.low.map((a) => h('a', { href: `#/artikel/${a.id}` },
+      h('div', { class: 'main' }, h('div', { class: 't' }, `${a.article_number} · ${a.name}`), h('div', { class: 's' }, a.force_element || '')),
+      h('div', { class: 'q' }, h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`)))))
+      : h('p', { class: 'muted' }, c.articles ? 'Alles is boven het minimum. Stel bij een artikel een minimum in om hier meldingen te krijgen.' : 'Nog geen artikelen. Begin met locaties aanmaken en daarna een Excel-import.'),
+    h('h2', 'Laatste mutaties'),
+    d.recent.length ? h('div', { class: 'card tight list' }, d.recent.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
+    h('p', h('a', { href: '#/historie' }, 'Alle historie →')),
+  );
+});
+
+route(/^#\/meer$/, async () => {
+  put(main(), h('h1', 'Meer'), h('div', { class: 'card tight list' },
+    h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
+    h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
+    can('admin') ? h('a', { href: '#/gebruikers' }, h('div', { class: 'main t' }, '👥 Gebruikers')) : null,
+    h('a', { href: '#/account' }, h('div', { class: 'main t' }, `👤 Account (${state.user.username})`))));
+});
+
+// ================================================================ scannen + mutaties
+let allLocations = null;
+async function loadLocations(force) {
+  if (!allLocations || force) allLocations = (await GET('/locations')).rows;
+  return allLocations;
+}
+
+/** Keuzelijst van locaties met zoekfilter. */
+function locationSelect(onPick, { exclude } = {}) {
+  const input = h('input', { placeholder: 'Of zoek een locatie op naam…' });
+  const list = h('div', { class: 'pick' });
+  const draw = async () => {
+    const locs = await loadLocations();
+    const q = input.value.toLowerCase();
+    const hits = locs.filter((l) => l.id !== exclude && (!q || l.path.toLowerCase().includes(q) || l.code.toLowerCase() === q)).slice(0, q ? 30 : 0);
+    put(list, ...hits.map((l) => h('button', { type: 'button', onclick: () => onPick(l) }, h('span', `${TYPE_ICON[l.type] || ''} ${l.path}`), h('span', { class: 'muted small mono' }, l.code))));
+  };
+  input.addEventListener('input', debounce(draw, 120));
+  return h('div', input, list);
+}
+
+const scanPage = { onScan: null, pending: null, pendingAction: null };
+
+route(/^#\/scan$/, async () => {
+  await loadLocations(true);
+  const flow = { stage: 'start' }; // start | article | location | action
+  const codeInput = h('input', { placeholder: 'Scan of typ een code…', autocomplete: 'off', autocapitalize: 'characters', enterkeyhint: 'go' });
+  const camBtn = h('button', { type: 'button' }, '📷 Camera');
+  const photoInput = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
+  const photoBtn = h('button', { type: 'button', onclick: () => photoInput.click() }, '🖼️ Foto');
+  const reader = h('div', { id: 'reader' });
+  const panel = h('div');
+  const secure = window.isSecureContext;
+
+  const setCam = async (on) => {
+    try {
+      if (on) { await scanner.start('reader', (c) => scanPage.onScan(c)); store.set('cam', true); }
+      else { await scanner.stop(); store.set('cam', false); }
+    } catch (e) { toast('Camera kon niet starten: ' + (e?.message || e), 'err'); store.set('cam', false); }
+    camBtn.textContent = scanner.running ? '⏹ Camera uit' : '📷 Camera';
+  };
+  camBtn.addEventListener('click', () => setCam(!scanner.running));
+  photoInput.addEventListener('change', async () => {
+    const f = photoInput.files[0]; photoInput.value = '';
+    if (!f) return;
+    try { scanPage.onScan(await scanner.scanFile(f)); } catch { feedback(false); toast('Geen QR-code gevonden op de foto', 'err'); }
+  });
+
+  const focusInput = () => { if (!('ontouchstart' in window)) codeInput.focus(); };
+  codeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); const v = codeInput.value.trim(); codeInput.value = ''; if (v) scanPage.onScan(v); }
+  });
+
+  // ---------- weergave
+  const expectText = () => ({
+    start: 'Scan een artikel, serienummer of locatie.',
+    location: flow.locPrompt || 'Scan de locatie.',
+    serial: 'Scan of kies het serienummer.',
+  }[flow.expect || 'start'] || 'Scan een code.');
+
+  function reset(msg) {
+    Object.keys(flow).forEach((k) => delete flow[k]);
+    flow.stage = 'start';
+    draw();
+    if (msg) toast(msg, 'ok');
+  }
+
+  function articleCard(a) {
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('div', { class: 'grow' },
+          h('div', { style: 'font-weight:700;font-size:1.1rem' }, a.name),
+          h('div', { class: 'muted small' }, `${a.article_number}${a.force_element ? ' · ' + a.force_element : ''} · `, h('span', { class: 'mono' }, a.code))),
+        h('div', { class: 'right' }, h('div', { style: 'font-size:1.4rem;font-weight:700' }, a.total), h('div', { class: 'muted small' }, a.unit || 'st'))),
+      a.min_stock > 0 && a.total < a.min_stock ? h('div', { class: 'notice err small' }, `Onder minimum (${a.min_stock})`) : null,
+      a.stock.length ? h('div', { class: 'small', style: 'margin-top:8px' }, a.stock.map((s) => h('div', { class: 'row' }, h('span', { class: 'grow' }, `📍 ${s.location}`), h('b', s.quantity))))
+        : h('div', { class: 'muted small', style: 'margin-top:8px' }, 'Niets op voorraad.'),
+      h('div', { class: 'small', style: 'margin-top:6px' }, h('a', { href: `#/artikel/${a.id}` }, 'Details en historie →')));
+  }
+
+  function draw() {
+    put(panel);
+    if (flow.stage === 'start') {
+      panel.append(h('p', { class: 'hint' }, expectText()));
+      if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
+      flow.expect = 'start';
+      return;
+    }
+    if (flow.stage === 'location') return drawLocation();
+    if (flow.article) panel.append(articleCard(flow.article));
+    if (!flow.action) {
+      flow.expect = 'start';
+      const a = flow.article;
+      if (flow.serialId) {
+        const s = a.serials.find((x) => x.id === flow.serialId);
+        panel.append(h('div', { class: 'notice ok' }, `Serienummer ${s.serial_number}: `, s.status === 'op_voorraad' ? `op ${s.location}` : s.status.replace('_', ' ') + (s.issued_to ? ` aan ${s.issued_to}` : '')));
+      }
+      if (!can('gebruiker')) { panel.append(h('p', { class: 'muted' }, 'Je hebt alleen leesrechten.')); return; }
+      panel.append(h('div', { class: 'actions' },
+        h('button', { class: 'big', onclick: () => startAction('ontvangst') }, '⬇️ Ontvangen'),
+        h('button', { class: 'big', onclick: () => startAction('verplaatsing') }, '↔️ Verplaatsen'),
+        h('button', { class: 'big', onclick: () => startAction('uitgifte') }, '⬆️ Uitgeven'),
+        a.serial_tracked ? null : h('button', { class: 'big', onclick: () => startAction('telling') }, '🔢 Tellen')),
+      h('p', { class: 'hint center' }, 'Of scan een ander artikel.'),
+      h('div', { class: 'center' }, h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
+      return;
+    }
+    drawAction();
+  }
+
+  function drawLocation() {
+    const l = flow.location;
+    panel.append(h('div', { class: 'card' },
+      h('div', { style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
+      h('div', { class: 'muted small' }, l.path, ' · ', h('span', { class: 'mono' }, l.code)),
+      l.bulk.length || l.serials.length ? h('div', { class: 'list', style: 'margin:8px -14px -14px' },
+        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number)), h('div', { class: 'q' }, b.quantity),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id) }, 'Kies') : null)),
+        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`)), h('div', { class: 'q' }, '1'),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id) }, 'Kies') : null)))
+        : h('p', { class: 'muted' }, 'Deze locatie is leeg.')));
+    panel.append(h('p', { class: 'hint' }, 'Scan een artikel om het hier te ontvangen, of kies een artikel hierboven.'),
+      h('div', { class: 'row' }, h('a', { class: 'btn', href: `#/locatie/${l.id}` }, 'Locatie openen'), h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
+    flow.expect = 'start';
+  }
+
+  async function pickArticleFromLocation(articleId, serialId) {
+    const a = (await GET(`/articles/${articleId}`));
+    const loc = flow.location;
+    reset();
+    flow.stage = 'article'; flow.article = a; flow.serialId = serialId || null; flow.presetLocation = loc;
+    draw();
+  }
+
+  // ---------- acties
+  function startAction(action) {
+    const a = flow.article;
+    flow.action = action;
+    flow.from = flow.to = null; flow.qty = null;
+    flow.serials = flow.serialId ? [flow.serialId] : [];
+    const preset = flow.presetLocation;
+    if (action === 'ontvangst' || action === 'telling') {
+      if (preset) flow.to = preset;
+    } else if (!a.serial_tracked) {
+      if (preset && a.stock.some((s) => s.location_id === preset.id)) flow.from = { id: preset.id, path: preset.path };
+      else if (a.stock.length === 1) flow.from = { id: a.stock[0].location_id, path: a.stock[0].location };
+    }
+    draw();
+  }
+
+  function stepEl(n, status, title, content) {
+    return h('div', { class: `step ${status}` }, h('div', { class: 'num' }, status === 'done' ? '✓' : n), h('div', { class: 'body' }, h('div', { style: 'font-weight:600' }, title), content));
+  }
+
+  function drawAction() {
+    const a = flow.article;
+    const act = flow.action;
+    const box = h('div', { class: 'card' });
+    const title = { ontvangst: '⬇️ Ontvangen', verplaatsing: '↔️ Verplaatsen', uitgifte: '⬆️ Uitgeven', telling: '🔢 Tellen' }[act];
+    box.append(h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'margin:0' }, title), h('button', { class: 'link', onclick: () => { flow.action = null; draw(); } }, 'Annuleren')));
+    let n = 1;
+    let ready = true;
+    flow.expect = 'start';
+
+    const locStep = (key, label, prompt, exclude) => {
+      const val = flow[key];
+      if (val) {
+        box.append(stepEl(n++, 'done', `${label.replace(/\?$/, '')}: ${val.path}`, h('button', { class: 'link', onclick: () => { flow[key] = null; draw(); } }, 'wijzigen')));
+        return true;
+      }
+      if (ready) {
+        flow.expect = 'location'; flow.expectKey = key; flow.locPrompt = prompt;
+        box.append(stepEl(n++, 'cur', label, h('div', h('div', { class: 'hint' }, prompt), locationSelect((l) => { flow[key] = l; draw(); }, { exclude }))));
+      } else box.append(stepEl(n++, '', label));
+      ready = false;
+      return false;
+    };
+
+    // Bronlocatie kiezen uit de huidige voorraad
+    const fromStep = () => {
+      if (flow.from) { box.append(stepEl(n++, 'done', `Van: ${flow.from.path}`, h('button', { class: 'link', onclick: () => { flow.from = null; draw(); } }, 'wijzigen'))); return; }
+      if (!a.stock.length) { box.append(h('div', { class: 'notice err' }, 'Er ligt niets op voorraad.')); ready = false; return; }
+      flow.expect = 'location'; flow.expectKey = 'from'; flow.locPrompt = 'Scan de locatie waar je het weghaalt, of kies hieronder.';
+      box.append(stepEl(n++, 'cur', 'Van welke locatie?', h('div', { class: 'pick' }, a.stock.map((s) =>
+        h('button', { onclick: () => { flow.from = { id: s.location_id, path: s.location }; draw(); } }, h('span', s.location), h('b', s.quantity))))));
+      ready = false;
+    };
+
+    // Serienummers kiezen
+    const serialStep = (multi) => {
+      const avail = a.serials.filter((s) => s.status === 'op_voorraad');
+      const chosen = flow.serials;
+      if (ready) {
+        flow.expect = 'serial';
+        const pick = h('div', { class: 'pick' }, avail.map((s) => h('button', {
+          class: chosen.includes(s.id) ? 'sel' : '',
+          onclick: () => { flow.serials = multi ? (chosen.includes(s.id) ? chosen.filter((x) => x !== s.id) : [...chosen, s.id]) : [s.id]; draw(); },
+        }, h('span', `SN ${s.serial_number}`), h('span', { class: 'muted small' }, s.location))));
+        box.append(stepEl(n++, chosen.length ? 'done' : 'cur', chosen.length ? `Serienummer${chosen.length > 1 ? 's' : ''}: ${chosen.length} gekozen` : 'Welk serienummer?',
+          avail.length ? h('div', h('div', { class: 'hint' }, 'Scan het serienummer-label of tik het aan.'), pick) : h('div', { class: 'notice err' }, 'Geen stuks op voorraad.')));
+      }
+      if (!chosen.length) ready = false;
+    };
+
+    const qtyStep = (label, max, initial) => {
+      if (!ready) { box.append(stepEl(n++, '', label)); return; }
+      const inp = h('input', { type: 'number', inputmode: 'numeric', min: act === 'telling' ? 0 : 1, max, value: flow.qty ?? initial ?? '', style: 'font-size:1.3rem;max-width:160px' });
+      inp.addEventListener('input', () => { flow.qty = inp.value; });
+      const stepBtns = h('div', { class: 'row' }, inp,
+        h('button', { onclick: () => { inp.value = Math.max(act === 'telling' ? 0 : 1, (+inp.value || 0) - 1); flow.qty = inp.value; } }, '−'),
+        h('button', { onclick: () => { inp.value = (+inp.value || 0) + 1; flow.qty = inp.value; } }, '+'),
+        max != null ? h('button', { onclick: () => { inp.value = max; flow.qty = max; } }, `alles (${max})`) : null);
+      box.append(stepEl(n++, 'cur', label, stepBtns));
+      flow.qtyInput = inp;
+      if (flow.qty == null) flow.qty = inp.value;
+    };
+
+    const note = h('input', { placeholder: 'Opmerking (optioneel)', value: flow.note || '' });
+    note.addEventListener('input', () => { flow.note = note.value; });
+    const issued = h('input', { placeholder: 'Uitgegeven aan (naam, eenheid, …)', value: flow.issuedTo || '' });
+    issued.addEventListener('input', () => { flow.issuedTo = issued.value; });
+    const serialText = h('textarea', { placeholder: 'Serienummers, één per regel (of scan ze achter elkaar)' }, flow.serialText || '');
+    serialText.addEventListener('input', () => { flow.serialText = serialText.value; });
+
+    if (act === 'ontvangst') {
+      locStep('to', 'Op welke locatie?', 'Scan de locatie waar je het neerlegt.');
+      if (a.serial_tracked) {
+        if (ready) { flow.expect = 'serialtext'; box.append(stepEl(n++, 'cur', 'Serienummers', h('div', h('div', { class: 'hint' }, 'Nieuwe serienummers typen of scannen. Een eerder uitgegeven nummer komt retour.'), serialText))); }
+        else box.append(stepEl(n++, '', 'Serienummers'));
+      } else qtyStep('Aantal', null, 1);
+    } else if (act === 'verplaatsing') {
+      if (a.serial_tracked) serialStep(true); else fromStep();
+      if (!a.serial_tracked) qtyStep('Aantal', flow.from ? a.stock.find((s) => s.location_id === flow.from.id)?.quantity : null, 1);
+      locStep('to', 'Naar welke locatie?', 'Scan de nieuwe locatie.', flow.from?.id);
+    } else if (act === 'uitgifte') {
+      if (a.serial_tracked) serialStep(true); else { fromStep(); qtyStep('Aantal', flow.from ? a.stock.find((s) => s.location_id === flow.from.id)?.quantity : null, 1); }
+      if (ready) box.append(stepEl(n++, 'cur', 'Aan wie?', issued));
+    } else if (act === 'telling') {
+      locStep('to', 'Welke locatie tel je?', 'Scan de locatie die je telt.');
+      const cur = flow.to ? (a.stock.find((s) => s.location_id === flow.to.id)?.quantity ?? 0) : null;
+      qtyStep(cur != null ? `Getelde aantal (systeem: ${cur})` : 'Getelde aantal', null, cur ?? '');
+    }
+
+    if (ready) {
+      box.append(h('div', { style: 'margin-top:10px' }, note));
+      const ok = h('button', { class: 'primary big', style: 'width:100%;margin-top:10px', onclick: () => submit(ok) }, 'Bevestigen');
+      box.append(ok);
+    }
+    panel.append(box);
+    if (ready && flow.qtyInput && act !== 'uitgifte') setTimeout(() => { flow.qtyInput?.select(); }, 30);
+  }
+
+  async function submit(btn) {
+    const a = flow.article; const act = flow.action;
+    btn.disabled = true;
+    try {
+      const base = { articleId: a.id, note: flow.note || '' };
+      if (act === 'ontvangst') {
+        if (a.serial_tracked) await POST('/actions/receive', { ...base, locationId: flow.to.id, serials: flow.serialText || '' });
+        else await POST('/actions/receive', { ...base, locationId: flow.to.id, quantity: +flow.qty });
+      } else if (act === 'verplaatsing') {
+        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/move', { ...base, serialItemId: sid, toLocationId: flow.to.id });
+        else await POST('/actions/move', { ...base, fromLocationId: flow.from.id, toLocationId: flow.to.id, quantity: +flow.qty });
+      } else if (act === 'uitgifte') {
+        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/issue', { ...base, serialItemId: sid, issuedTo: flow.issuedTo || '' });
+        else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
+      } else if (act === 'telling') {
+        const r = await POST('/actions/count', { ...base, locationId: flow.to.id, countedQuantity: +flow.qty });
+        if (r.difference !== 0) toast(`Verschil ${r.difference > 0 ? '+' : ''}${r.difference} verwerkt`, 'ok');
+      }
+      feedback(true);
+      const msg = `${MOVE_LABEL[act]} opgeslagen`;
+      const fresh = await GET(`/articles/${a.id}`);
+      const keepLoc = flow.presetLocation;
+      reset(msg);
+      flow.stage = 'article'; flow.article = fresh; flow.presetLocation = keepLoc;
+      draw();
+    } catch (e) {
+      feedback(false); toast(e.message, 'err'); btn.disabled = false;
+    }
+  }
+
+  // ---------- scan verwerken
+  scanPage.onScan = async (raw) => {
+    const code = String(raw).trim();
+    if (!code) return;
+    // Serienummers invoeren bij ontvangst: alles wat geen bekende code is, wordt toegevoegd.
+    if (flow.expect === 'serialtext') {
+      try {
+        const hit = await GET(`/scan/${encodeURIComponent(code)}`);
+        if (hit.type === 'location') { flow.to = { id: hit.location.id, path: hit.location.path }; feedback(); draw(); return; }
+      } catch { /* onbekend = nieuw serienummer */ }
+      flow.serialText = (flow.serialText ? flow.serialText.replace(/\s*$/, '\n') : '') + code;
+      feedback(); draw(); return;
+    }
+    let hit;
+    try { hit = await GET(`/scan/${encodeURIComponent(code)}`); } catch (e) { feedback(false); toast(e.message, 'err'); return; }
+    feedback(true);
+    if (hit.type === 'location') {
+      const loc = { id: hit.location.id, path: hit.location.path };
+      if (flow.expect === 'location') {
+        if (flow.expectKey === 'to' && flow.from && flow.from.id === loc.id) { toast('Dat is dezelfde locatie', 'err'); return; }
+        if (flow.expectKey === 'from' && !flow.article.stock.some((s) => s.location_id === loc.id)) { toast('Hier ligt dit artikel niet', 'err'); return; }
+        flow[flow.expectKey] = loc; draw(); return;
+      }
+      if (flow.action) { toast('Deze stap verwacht geen locatie', 'err'); return; }
+      reset(); flow.stage = 'location'; flow.location = hit.location; draw(); return;
+    }
+    if (hit.type === 'serial_multiple') {
+      dialog('Welk artikel?', h('div', { class: 'pick' }, hit.serials.map((s) => h('button', { onclick: async () => {
+        closeDialog(); const a = await GET(`/articles/${s.article_id}`); const pl = flow.presetLocation; reset(); flow.stage = 'article'; flow.article = a; flow.serialId = s.id; flow.presetLocation = pl; draw();
+      } }, h('span', `${s.article_number} ${s.name}`), h('span', { class: 'muted small' }, s.location || s.status)))), [h('button', { onclick: closeDialog }, 'Annuleren')]);
+      return;
+    }
+    const article = hit.article;
+    const serialId = hit.type === 'serial' ? hit.serialId : null;
+    // Serienummer scannen tijdens het kiezen van serienummers
+    if (flow.action && serialId && flow.article?.id === article.id && ['verplaatsing', 'uitgifte'].includes(flow.action)) {
+      const s = article.serials.find((x) => x.id === serialId);
+      if (s.status !== 'op_voorraad') { toast(`SN ${s.serial_number} is niet op voorraad`, 'err'); return; }
+      if (!flow.serials.includes(serialId)) flow.serials.push(serialId);
+      draw(); return;
+    }
+    // Locatie gescand en daarna artikel: direct ontvangen-op-locatie aanbieden
+    const pl = flow.stage === 'location' ? { id: flow.location.id, path: flow.location.path } : (flow.action ? null : flow.presetLocation);
+    reset();
+    flow.stage = 'article'; flow.article = article; flow.serialId = serialId; flow.presetLocation = pl;
+    draw();
+  };
+
+  put(main(), 
+    h('h1', 'Scannen'),
+    h('div', { class: 'card' },
+      h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) scanPage.onScan(v); } }, 'Zoek')),
+      h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
+      reader),
+    panel);
+  draw();
+  if (secure && store.get('cam', false) && 'ontouchstart' in window) setCam(true);
+  focusInput();
+  if (scanPage.pending) {
+    const p = scanPage.pending; const act = scanPage.pendingAction;
+    scanPage.pending = null; scanPage.pendingAction = null;
+    await scanPage.onScan(p);
+    if (act && flow.article) startAction(act);
+  }
+});
+
+// ================================================================ artikelen
+route(/^#\/artikelen$/, async () => {
+  const fes = await GET('/force-elements');
+  const q = h('input', { type: 'search', placeholder: 'Zoek op nummer, naam of serienummer…', value: store.get('artq', '') });
+  const fe = h('select', h('option', { value: '' }, 'Alle force elements'), fes.map((f) => h('option', { value: f.name, selected: f.name === store.get('artfe', '') }, `${f.name} (${f.n})`)));
+  const low = h('input', { type: 'checkbox' });
+  const listEl = h('div', { class: 'card tight' });
+  const info = h('span', { class: 'muted small' });
+  const selected = new Set();
+  const selInfo = h('span', { class: 'small' });
+  let offset = 0;
+  let rows = [];
+  let total = 0;
+
+  const updateSel = () => { selInfo.textContent = selected.size ? `${selected.size} geselecteerd` : ''; };
+  const load = async (more) => {
+    store.set('artq', q.value); store.set('artfe', fe.value);
+    if (!more) { offset = 0; rows = []; }
+    const p = new URLSearchParams({ q: q.value, fe: fe.value, low: low.checked ? '1' : '', limit: 100, offset });
+    const r = await GET('/articles?' + p);
+    total = r.total; rows = rows.concat(r.rows); offset = rows.length;
+    info.textContent = `${total} artikel${total === 1 ? '' : 'en'}`;
+    const tbl = h('table', h('thead', h('tr',
+      h('th', { style: 'width:34px' }, h('input', { type: 'checkbox', title: 'Alles selecteren', onchange: (e) => { rows.forEach((a) => e.target.checked ? selected.add(a.id) : selected.delete(a.id)); load(false); } })),
+      h('th', 'Artikel'), h('th', { class: 'hide-sm' }, 'Force element'), h('th', { class: 'right' }, 'Voorraad'))),
+    h('tbody', rows.map((a) => h('tr', { class: 'click', onclick: (e) => { if (e.target.type !== 'checkbox') go(`#/artikel/${a.id}`); } },
+      h('td', h('input', { type: 'checkbox', checked: selected.has(a.id), onchange: (e) => { e.target.checked ? selected.add(a.id) : selected.delete(a.id); updateSel(); } })),
+      h('td', h('div', { style: 'font-weight:600' }, a.name), h('div', { class: 'muted small' }, a.article_number, a.serial_tracked ? ' · SN' : '', a.location_count > 1 ? ` · ${a.location_count} locaties` : '')),
+      h('td', { class: 'small' }, a.force_element),
+      h('td', { class: 'right nowrap' }, a.min_stock > 0 && a.total < a.min_stock ? h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`) : h('b', a.total))))));
+    put(listEl, h('div', { class: 'tablewrap' }, tbl),
+      rows.length < total ? h('div', { class: 'pager' }, h('button', { onclick: () => load(true) }, `Meer laden (${total - rows.length})`)) : null,
+      !rows.length ? h('p', { class: 'center muted', style: 'padding:16px' }, 'Geen artikelen gevonden.') : null);
+    updateSel();
+  };
+  q.addEventListener('input', debounce(() => load(false), 250));
+  fe.addEventListener('change', () => load(false));
+  low.addEventListener('change', () => load(false));
+
+  put(main(), 
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Artikelen'),
+      can('beheerder') ? h('button', { class: 'primary', onclick: () => editArticle() }, '+ Nieuw artikel') : null),
+    h('div', { class: 'card stack' },
+      q,
+      h('div', { class: 'row' }, h('div', { class: 'grow' }, fe), h('label', { class: 'cb' }, low, 'Onder minimum'))),
+    h('div', { class: 'row', style: 'margin-bottom:8px' }, info, h('span', { class: 'spacer' }), selInfo,
+      h('button', { onclick: () => {
+        if (selected.size) labelDialog('articles', { ids: [...selected].join(',') }, selected.size);
+        else labelDialog('articles', { all: 1, fe: fe.value }, fe.value ? undefined : total);
+      } }, '🏷️ Labels')),
+    listEl);
+  load(false);
+});
+
+async function editArticle(a) {
+  const fes = await GET('/force-elements');
+  const dl = h('datalist', { id: 'fe-list' }, fes.map((f) => h('option', { value: f.name })));
+  document.body.append(dl);
+  formDialog(a ? 'Artikel bewerken' : 'Nieuw artikel', [
+    { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true },
+    { name: 'name', label: 'Benaming', value: a?.name, required: true },
+    { name: 'force_element', label: 'Force element (groep)', value: a?.force_element },
+    { name: 'unit', label: 'Eenheid', value: a?.unit || 'st' },
+    { name: 'min_stock', label: 'Minimumvoorraad (0 = geen melding)', type: 'number', value: a?.min_stock ?? 0, inputmode: 'numeric' },
+    { name: 'serial_tracked', label: 'Volgen per serienummer', type: 'checkbox', value: a?.serial_tracked },
+    { name: 'description', label: 'Omschrijving / opmerking', type: 'textarea', value: a?.description },
+  ], async (v) => {
+    if (a) { await PUT(`/articles/${a.id}`, v); toast('Opgeslagen', 'ok'); render(); }
+    else { const r = await POST('/articles', v); toast('Artikel aangemaakt', 'ok'); go(`#/artikel/${r.id}`); }
+  });
+  $('#dialog input[name=force_element]')?.setAttribute('list', 'fe-list');
+}
+
+route(/^#\/artikel\/(\d+)$/, async (id) => {
+  const [a, hist] = await Promise.all([GET(`/articles/${id}`), GET(`/movements?article=${id}&limit=50`)]);
+  const gotoScan = (action) => {
+    scanPage.pending = a.code;
+    scanPage.pendingAction = action;
+    go('#/scan');
+  };
+  const inStock = a.serials.filter((s) => s.status === 'op_voorraad');
+  const other = a.serials.filter((s) => s.status !== 'op_voorraad');
+  put(main(), 
+    h('div', { class: 'crumbs' }, h('a', { href: '#/artikelen' }, '← Artikelen')),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, a.name),
+      can('beheerder') ? h('button', { onclick: () => editArticle(a) }, '✏️ Bewerken') : null,
+      h('button', { onclick: () => labelDialog('articles', { ids: a.id }, 1) }, '🏷️ Label')),
+    h('div', { class: 'card' }, h('div', { class: 'formgrid small' },
+      h('div', h('div', { class: 'muted' }, 'Artikelnummer'), h('b', a.article_number)),
+      h('div', h('div', { class: 'muted' }, 'Force element'), h('b', a.force_element || '—')),
+      h('div', h('div', { class: 'muted' }, 'Totaal op voorraad'), h('b', `${a.total} ${a.unit}`), a.min_stock > 0 ? h('span', { class: `badge ${a.total < a.min_stock ? 'err' : 'ok'}`, style: 'margin-left:6px' }, `min ${a.min_stock}`) : null),
+      h('div', h('div', { class: 'muted' }, 'QR-code'), h('b', { class: 'mono' }, a.code), a.serial_tracked ? h('span', { class: 'badge', style: 'margin-left:6px' }, 'serienummers') : null)),
+      a.description ? h('p', { class: 'small' }, a.description) : null),
+    can('gebruiker') ? h('div', { class: 'actions', style: 'margin-bottom:12px' },
+      h('button', { onclick: () => gotoScan('ontvangst') }, '⬇️ Ontvangen'),
+      h('button', { onclick: () => gotoScan('verplaatsing') }, '↔️ Verplaatsen'),
+      h('button', { onclick: () => gotoScan('uitgifte') }, '⬆️ Uitgeven'),
+      a.serial_tracked ? null : h('button', { onclick: () => gotoScan('telling') }, '🔢 Tellen')) : null,
+    h('h2', 'Locaties'),
+    a.stock.length ? h('div', { class: 'card tight list' }, a.stock.map((s) => h('a', { href: `#/locatie/${s.location_id}` }, h('div', { class: 'main t' }, `📍 ${s.location}`), h('div', { class: 'q' }, s.quantity))))
+      : h('p', { class: 'muted' }, 'Niets op voorraad.'),
+    a.serial_tracked ? [
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, `Serienummers (${inStock.length} op voorraad)`),
+        a.serials.length ? h('button', { onclick: () => labelDialog('serials', { article: a.id }, a.serials.filter((s) => s.status !== 'afgeschreven').length) }, '🏷️ Serie-labels') : null),
+      h('div', { class: 'card tight list' }, [...inStock, ...other].map((s) => h('div', { class: 'item' },
+        h('div', { class: 'main' }, h('div', { class: 't mono' }, s.serial_number), h('div', { class: 's' },
+          s.status === 'op_voorraad' ? `📍 ${s.location}` : `${s.status.replace('_', ' ')}${s.issued_to ? ' aan ' + s.issued_to : ''}`, s.notes ? ` · ${s.notes}` : '')),
+        h('span', { class: `badge ${s.status === 'op_voorraad' ? 'ok' : s.status === 'uitgegeven' ? 'warn' : 'err'}` }, s.status.replace('_', ' ')),
+        can('beheerder') ? h('button', { class: 'link', title: 'Bewerken', onclick: () => editSerial(s) }, '✏️') : null))),
+      !a.serials.length ? h('p', { class: 'muted' }, 'Nog geen serienummers.') : null,
+    ] : null,
+    h('h2', 'Historie'),
+    hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m, { showArticle: false }))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
+    can('admin') ? h('p', { style: 'margin-top:24px' }, h('button', { class: 'danger', onclick: async () => {
+      if (!(await confirmDialog('Artikel verwijderen', `${a.article_number} ${a.name} en de historie ervan verwijderen?`, 'Verwijderen'))) return;
+      try { await DEL(`/articles/${a.id}`); toast('Verwijderd', 'ok'); go('#/artikelen'); } catch (e) { toast(e.message, 'err'); }
+    } }, 'Artikel verwijderen')) : null,
+  );
+});
+
+function editSerial(s) {
+  formDialog(`Serienummer ${s.serial_number}`, [
+    { name: 'serial_number', label: 'Serienummer', value: s.serial_number },
+    { name: 'notes', label: 'Opmerking', type: 'textarea', value: s.notes },
+  ], async (v) => { await PUT(`/serials/${s.id}`, v); toast('Opgeslagen', 'ok'); render(); });
+  if (s.status === 'op_voorraad') {
+    $('#dialog .df').prepend(h('button', { class: 'danger', onclick: async () => {
+      closeDialog();
+      if (!(await confirmDialog('Afschrijven', `Serienummer ${s.serial_number} afschrijven (kapot of kwijt)?`, 'Afschrijven'))) return;
+      await POST(`/serials/${s.id}/writeoff`, {}); toast('Afgeschreven', 'ok'); render();
+    } }, 'Afschrijven'));
+  }
+}
+
+// ================================================================ locaties
+async function editLocation(l, parentId) {
+  const { rows, types } = await GET('/locations');
+  const exclude = new Set();
+  if (l) {
+    // Een locatie kan niet onder zichzelf of een eigen sublocatie
+    const kids = (id) => rows.filter((r) => r.parent_id === id).forEach((r) => { exclude.add(r.id); kids(r.id); });
+    exclude.add(l.id); kids(l.id);
+  }
+  formDialog(l ? 'Locatie bewerken' : 'Nieuwe locatie', [
+    { name: 'name', label: 'Naam', value: l?.name, placeholder: 'bijv. Stelling A, Plank 3, Kast 2' },
+    { name: 'type', label: 'Soort', type: 'select', value: l?.type || 'stelling', options: types.map((t) => ({ value: t, label: `${TYPE_ICON[t]} ${t}` })) },
+    { name: 'parent_id', label: 'Ligt in', type: 'select', value: l ? l.parent_id ?? '' : parentId ?? '', options: [{ value: '', label: '— (hoofdlocatie)' }, ...rows.filter((r) => !exclude.has(r.id)).map((r) => ({ value: r.id, label: r.path }))] },
+    { name: 'notes', label: 'Opmerking', type: 'textarea', value: l?.notes },
+  ], async (v) => {
+    if (l) { await PUT(`/locations/${l.id}`, v); toast('Opgeslagen', 'ok'); render(); }
+    else { const r = await POST('/locations', v); toast('Locatie aangemaakt', 'ok'); allLocations = null; go(`#/locatie/${r.id}`); }
+  });
+}
+
+async function bulkLocations(parent) {
+  const { types } = await GET('/locations');
+  formDialog(`Meerdere sublocaties in ${parent.name}`, [
+    { name: 'prefix', label: 'Naam', value: 'Plank', hint: 'Er komt een nummer achter: Plank 1, Plank 2, …' },
+    { name: 'type', label: 'Soort', type: 'select', value: 'plank', options: types.map((t) => ({ value: t, label: `${TYPE_ICON[t]} ${t}` })) },
+    { name: 'from', label: 'Van nummer', type: 'number', value: 1, inputmode: 'numeric' },
+    { name: 'to', label: 'Tot en met', type: 'number', value: 5, inputmode: 'numeric' },
+  ], async (v) => {
+    const r = await POST('/locations/bulk', { ...v, parent_id: parent.id });
+    toast(`${r.ids.length} locaties aangemaakt`, 'ok'); allLocations = null; render();
+  }, 'Aanmaken');
+}
+
+route(/^#\/locaties$/, async () => {
+  const { rows } = await GET('/locations');
+  const q = h('input', { type: 'search', placeholder: 'Zoek locatie…' });
+  const tree = h('div', { class: 'card tight tree' });
+  const byParent = new Map();
+  rows.forEach((r) => { const k = r.parent_id ?? 0; if (!byParent.has(k)) byParent.set(k, []); byParent.get(k).push(r); });
+  for (const list of byParent.values()) list.sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+  const collapsed = new Set(store.get('collapsed', []));
+  const draw = () => {
+    const term = q.value.toLowerCase();
+    const out = [];
+    const line = (r, depth) => {
+      const kids = byParent.get(r.id) || [];
+      const items = r.bulk_units + r.serial_count;
+      out.push(h('a', { href: `#/locatie/${r.id}` },
+        h('span', { class: 'ind', style: `width:${depth * 18}px` }),
+        kids.length && !term ? h('button', { class: 'link', onclick: (e) => { e.preventDefault(); collapsed.has(r.id) ? collapsed.delete(r.id) : collapsed.add(r.id); store.set('collapsed', [...collapsed]); draw(); } }, collapsed.has(r.id) ? '▸' : '▾') : h('span', { style: 'width:20px;display:inline-block' }),
+        h('span', { class: 'main', style: 'flex:1' }, `${TYPE_ICON[r.type] || ''} `, term ? r.path : r.name),
+        items ? h('span', { class: 'badge' }, `${items} st`) : null,
+        h('span', { class: 'muted small mono' }, r.code)));
+      if (!term && !collapsed.has(r.id)) kids.forEach((k) => line(k, depth + 1));
+    };
+    if (term) rows.filter((r) => r.path.toLowerCase().includes(term) || r.code.toLowerCase() === term).forEach((r) => line(r, 0));
+    else (byParent.get(0) || []).forEach((r) => line(r, 0));
+    put(tree, ...(out.length ? out : [h('p', { class: 'center muted', style: 'padding:16px' }, rows.length ? 'Niets gevonden.' : 'Nog geen locaties. Maak er een aan, bijvoorbeeld "Stelling A" of "Kast 1".')]));
+  };
+  q.addEventListener('input', debounce(draw, 150));
+  put(main(), 
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Locaties'),
+      rows.length ? h('button', { onclick: () => labelDialog('locations', { all: 1 }, rows.length) }, '🏷️ Alle labels') : null,
+      can('beheerder') ? h('button', { class: 'primary', onclick: () => editLocation() }, '+ Nieuwe locatie') : null),
+    h('div', { class: 'card' }, q), tree);
+  draw();
+});
+
+route(/^#\/locatie\/(\d+)$/, async (id) => {
+  const recursive = store.get('locrec', true);
+  const l = await GET(`/locations/${id}?recursive=${recursive ? 1 : 0}`);
+  const hist = await GET(`/movements?location=${id}&limit=30`);
+  const parts = l.path.split(' › ');
+  const rec = h('input', { type: 'checkbox', checked: recursive, onchange: (e) => { store.set('locrec', e.target.checked); render(); } });
+  const showLoc = recursive && l.children.length;
+  put(main(), 
+    h('div', { class: 'crumbs' }, h('a', { href: '#/locaties' }, '← Locaties'), parts.length > 1 ? ` · ${parts.slice(0, -1).join(' › ')}` : ''),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
+      h('button', { onclick: () => labelDialog('locations', { ids: l.id }, 1) }, '🏷️ Label'),
+      l.children.length ? h('button', { onclick: () => labelDialog('locations', { tree: l.id }) }, '🏷️ Met sublocaties') : null),
+    h('div', { class: 'muted small', style: 'margin:-6px 0 10px' }, `${l.type} · `, h('span', { class: 'mono' }, l.code), l.notes ? ` · ${l.notes}` : ''),
+    can('beheerder') ? h('div', { class: 'row', style: 'margin-bottom:12px' },
+      h('button', { onclick: () => editLocation(null, l.id) }, '+ Sublocatie'),
+      h('button', { onclick: () => bulkLocations(l) }, '+ Meerdere (Plank 1–n)'),
+      h('button', { onclick: () => editLocation(l) }, '✏️ Bewerken'),
+      h('button', { class: 'danger', onclick: async () => {
+        if (!(await confirmDialog('Locatie verwijderen', `${l.path} verwijderen?`, 'Verwijderen'))) return;
+        try { await DEL(`/locations/${l.id}`); allLocations = null; toast('Verwijderd', 'ok'); go('#/locaties'); } catch (e) { toast(e.message, 'err'); }
+      } }, 'Verwijderen')) : null,
+    l.children.length ? [h('h2', 'Sublocaties'), h('div', { class: 'card tight list' }, l.children.map((c) => h('a', { href: `#/locatie/${c.id}` }, h('div', { class: 'main t' }, `${TYPE_ICON[c.type] || ''} ${c.name}`), h('span', { class: 'muted small mono' }, c.code))))] : null,
+    h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Inhoud'), l.children.length ? h('label', { class: 'cb small' }, rec, 'incl. sublocaties') : null),
+    l.bulk.length || l.serials.length ? h('div', { class: 'card tight list' },
+      l.bulk.map((b) => h('a', { href: `#/artikel/${b.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, b.force_element ? ` · ${b.force_element}` : '', showLoc ? ` · 📍 ${b.location}` : '')), h('div', { class: 'q' }, `${b.quantity} ${b.unit}`))),
+      l.serials.map((s) => h('a', { href: `#/artikel/${s.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`, showLoc ? ` · 📍 ${s.location}` : '')), h('div', { class: 'q' }, '1'))))
+      : h('p', { class: 'muted' }, 'Leeg.'),
+    h('h2', 'Historie'),
+    hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
+  );
+});
+
+// ================================================================ historie
+route(/^#\/historie$/, async () => {
+  const type = h('select', h('option', { value: '' }, 'Alle soorten'), Object.entries(MOVE_LABEL).map(([k, v]) => h('option', { value: k }, v)));
+  const list = h('div', { class: 'card tight list' });
+  let offset = 0;
+  const more = h('button', { onclick: () => load(true) }, 'Meer laden');
+  const load = async (append) => {
+    if (!append) { offset = 0; put(list, ); }
+    const rows = await GET(`/movements?limit=100&offset=${offset}&type=${type.value}`);
+    offset += rows.length;
+    rows.forEach((m) => list.append(movementLine(m)));
+    more.hidden = rows.length < 100;
+    if (!offset) put(list, h('p', { class: 'center muted', style: 'padding:16px' }, 'Geen mutaties.'));
+  };
+  type.addEventListener('change', () => load(false));
+  put(main(), h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Historie'), h('div', { style: 'min-width:180px' }, type)), list, h('div', { class: 'pager' }, more));
+  load(false);
+});
+
+// ================================================================ import / export
+route(/^#\/import$/, async () => {
+  const file = h('input', { type: 'file', accept: '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const out = h('div');
+  let buf = null;
+  const showResult = (r) => {
+    const s = r.stats;
+    put(out, h('div', { class: `card ${r.dryRun ? '' : ''}` },
+      h('h2', { style: 'margin-top:0' }, r.dryRun ? 'Voorbeeld (nog niets opgeslagen)' : '✅ Import voltooid'),
+      h('p', { class: 'small muted' }, `Tabblad "${r.sheet}", herkende kolommen: ${r.columns.join(', ')}`),
+      h('table', h('tbody',
+        h('tr', h('td', 'Rijen gelezen'), h('td', { class: 'right' }, s.rows)),
+        h('tr', h('td', 'Nieuwe artikelen'), h('td', { class: 'right' }, s.articlesCreated)),
+        h('tr', h('td', 'Bestaande artikelen bijgewerkt'), h('td', { class: 'right' }, s.articlesUpdated)),
+        h('tr', h('td', 'Stuks met serienummer'), h('td', { class: 'right' }, s.serialsCreated)),
+        h('tr', h('td', 'Bulkaantal toegevoegd'), h('td', { class: 'right' }, s.quantityAdded)),
+        h('tr', h('td', 'Nieuwe locaties'), h('td', { class: 'right' }, s.locationsCreated)),
+        h('tr', h('td', 'Rijen overgeslagen'), h('td', { class: 'right' }, s.skipped)))),
+      r.warnings.length ? [h('h3', `Meldingen (${r.warnings.length})`), h('div', { class: 'small', style: 'max-height:260px;overflow:auto' }, r.warnings.map((w) => h('div', { class: 'notice small' }, `Rij ${w.row}: ${w.message}`)))] : null,
+      r.dryRun && can('beheerder') ? h('button', { class: 'primary big', style: 'width:100%;margin-top:12px', onclick: async (e) => {
+        e.target.disabled = true;
+        try { showResult(await api('POST', '/import?commit=1', buf)); allLocations = null; toast('Import opgeslagen', 'ok'); } catch (x) { toast(x.message, 'err'); e.target.disabled = false; }
+      } }, 'Importeren') : null,
+      !r.dryRun ? h('div', { class: 'row', style: 'margin-top:12px' }, h('a', { class: 'btn', href: '#/artikelen' }, 'Naar artikelen'), h('button', { onclick: () => labelDialog('articles', { all: 1 }) }, '🏷️ Alle artikellabels')) : null));
+  };
+  file.addEventListener('change', async () => {
+    const f = file.files[0];
+    if (!f) return;
+    buf = await f.arrayBuffer();
+    put(out, h('p', { class: 'muted' }, 'Bestand controleren…'));
+    try { showResult(await api('POST', '/import', buf)); } catch (e) { put(out, h('div', { class: 'notice err' }, e.message)); }
+  });
+  put(main(), 
+    h('h1', 'Excel import / export'),
+    h('div', { class: 'card' },
+      h('h2', { style: 'margin-top:0' }, '⬇️ Exporteren'),
+      h('p', { class: 'small muted' }, 'Excel met tabbladen Artikelen, Voorraad per locatie, Serienummers, Locaties en Historie.'),
+      h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/api/export' }, 'Download voorraad (.xlsx)'), h('a', { class: 'btn', href: '/api/export?history=0' }, 'Zonder historie'),
+        can('admin') ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
+    can('beheerder') ? h('div', { class: 'card stack' },
+      h('h2', { style: 'margin-top:0' }, '⬆️ Importeren'),
+      h('p', { class: 'small' }, 'Kolommen die herkend worden: ', h('b', 'Artikelnummer'), ' (verplicht), Benaming, Force element, Serienummer, Aantal, Locatie, Minimum. ',
+        'Dubbele artikelnummers worden samengevoegd. Rijen met een serienummer worden per stuk gevolgd. Zonder kolom Aantal telt elke rij als 1. ',
+        'Zonder locatie komt alles in "Nog in te delen"; daarna verplaats je het met scannen.'),
+      h('p', h('a', { href: '/api/import/template' }, 'Voorbeeldbestand downloaden')),
+      file, h('p', { class: 'hint' }, 'Je krijgt eerst een voorbeeld te zien; pas na "Importeren" wordt er iets opgeslagen.'),
+      out) : null);
+});
+
+// ================================================================ gebruikers
+route(/^#\/gebruikers$/, async () => {
+  const users = await GET('/users');
+  const roleOpts = Object.entries(ROLE_LABEL).map(([value, label]) => ({ value, label }));
+  put(main(), 
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Gebruikers'),
+      h('button', { class: 'primary', onclick: () => formDialog('Nieuwe gebruiker', [
+        { name: 'username', label: 'Gebruikersnaam', autocomplete: 'off' },
+        { name: 'displayName', label: 'Naam (optioneel)' },
+        { name: 'role', label: 'Rol', type: 'select', value: 'gebruiker', options: roleOpts },
+        { name: 'password', label: 'Wachtwoord (minstens 8 tekens)', type: 'password', autocomplete: 'new-password' },
+      ], async (v) => { await POST('/users', v); toast('Gebruiker aangemaakt', 'ok'); render(); }) }, '+ Gebruiker')),
+    h('div', { class: 'card tight list' }, users.map((u) => h('div', { class: 'item' },
+      h('div', { class: 'main' }, h('div', { class: 't' }, u.display_name || u.username, u.active ? '' : ' (uitgeschakeld)'), h('div', { class: 's' }, `${u.username} · ${ROLE_LABEL[u.role]}`)),
+      h('button', { onclick: () => formDialog(`Gebruiker ${u.username}`, [
+        { name: 'displayName', label: 'Naam', value: u.display_name },
+        { name: 'role', label: 'Rol', type: 'select', value: u.role, options: roleOpts },
+        { name: 'active', label: 'Actief (mag inloggen)', type: 'checkbox', value: u.active },
+        { name: 'password', label: 'Nieuw wachtwoord (leeg = niet wijzigen)', type: 'password', autocomplete: 'new-password' },
+      ], async (v) => { await PUT(`/users/${u.id}`, v); toast('Opgeslagen', 'ok'); render(); }) }, 'Bewerken')))),
+    h('div', { class: 'card small' }, h('b', 'Rollen'), h('ul', Object.values(ROLE_LABEL).map((r) => h('li', r)))));
+});
+
+route(/^#\/account$/, async () => {
+  put(main(), h('h1', 'Account'),
+    h('div', { class: 'card' }, h('p', `Ingelogd als `, h('b', state.user.username), ` (${ROLE_LABEL[state.user.role]})`),
+      h('div', { class: 'row' },
+        h('button', { onclick: () => formDialog('Wachtwoord wijzigen', [
+          { name: 'current', label: 'Huidig wachtwoord', type: 'password', autocomplete: 'current-password' },
+          { name: 'password', label: 'Nieuw wachtwoord (minstens 8 tekens)', type: 'password', autocomplete: 'new-password' },
+        ], async (v) => { await POST('/me/password', v); toast('Wachtwoord gewijzigd', 'ok'); }) }, 'Wachtwoord wijzigen'),
+        h('button', { class: 'danger', onclick: async () => { await POST('/logout'); state.user = null; go('#/login'); } }, 'Uitloggen'))));
+});

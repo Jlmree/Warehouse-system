@@ -1,0 +1,24 @@
+{
+  "name": "warehouse-system",
+  "version": "1.0.0",
+  "description": "Zelf-gehoste magazijnbeheer webapp met QR-codes",
+  "main": "src/server.js",
+  "private": true,
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2",
+    "html5-qrcode": "^2.3.8",
+    "pdfkit": "^0.17.2",
+    "qrcode": "^1.5.4",
+    "selfsigned": "^2.4.1"
+  }
+}

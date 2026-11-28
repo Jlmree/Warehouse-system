@@ -1,2 +1,117 @@
 # Warehouse-system
-Systeem bedoelt om voorraad te beheren.
+
+Zelf-gehoste webapp voor magazijnbeheer. Hij houdt bij **hoeveel** er van elk artikel is en **waar** het ligt. Elk artikel, elke locatie en elk stuk met serienummer krijgt een eigen QR-code. Je scant met de camera van je telefoon of met een losse USB- of Bluetooth-scanner.
+
+## Wat zit erin
+
+- **Artikelen**: artikelnummer, benaming, force element (groep), eenheid en minimumvoorraad. Een artikel is óf bulkvoorraad (aantallen per locatie) óf wordt **per serienummer** gevolgd.
+- **Locaties als boomstructuur**: bijvoorbeeld `Stelling A › Plank 3 › Palletbox 2` of `Kast 1 › Plank 2`. In één keer maak je *Plank 1 t/m 6* aan.
+- **Scannen**: scan een artikel en kies daarna **Ontvangen**, **Verplaatsen**, **Uitgeven** of **Tellen**. De app vraagt dan om de locatie te scannen. Scan je eerst een locatie, dan zie je wat daar ligt.
+- **Historie**: elke mutatie wordt bewaard, met wie, wanneer, van waar naar waar en hoeveel.
+- **Minimumvoorraad**: op het overzicht zie je welke artikelen onder het minimum zitten.
+- **Excel-import** met een voorbeeld vooraf, en **Excel-export** van voorraad, serienummers, locaties en historie.
+- **QR-labels als PDF**: kleine stickers op A4-vellen (65, 40, 24 of 84 per vel) of één label per pagina voor een labelprinter. Al gebruikte stickers op een vel kun je overslaan.
+- **Gebruikers met rollen**: admin, beheerder, gebruiker (scannen/muteren) en lezer (alleen kijken).
+- **Dagelijkse back-up** van de database, en een back-up die je kunt downloaden.
+
+## Installeren op een server of NAS (Docker)
+
+Je hebt een machine in je netwerk met Docker nodig, zoals een Synology/QNAP-NAS, een Raspberry Pi 4/5 of een oude pc met Linux.
+
+```bash
+git clone https://github.com/Jlmree/Warehouse-system.git
+cd Warehouse-system
+# Pas in docker-compose.yml TLS_HOSTS aan naar het IP-adres van je server
+docker compose up -d --build
+```
+
+Open daarna in een browser:
+
+- `http://<ip-van-server>:8080` voor pc's
+- `https://<ip-van-server>:8443` op de **telefoon**, want de camera werkt alleen via https
+
+De eerste keer maak je het **admin-account** aan. Daarna kun je onder *Gebruikers* collega's toevoegen.
+
+**Synology Container Manager**: maak een *Project* aan, kies de map met deze repo en gebruik de `docker-compose.yml`.
+
+### Waarom https en die waarschuwing?
+
+Browsers geven alleen via https toegang tot de camera. De app maakt zelf een certificaat aan (in `data/tls/`). Omdat dat niet door een officiële partij is uitgegeven, toont de telefoon één keer de waarschuwing *"verbinding is niet privé"*. Kies **Geavanceerd → Toch doorgaan**. Het verkeer blijft gewoon versleuteld en binnen je eigen netwerk.
+
+Heb je al een eigen certificaat of een reverse proxy (bijvoorbeeld de Synology-reverse-proxy of Caddy)? Zet dan `TLS_KEY` en `TLS_CERT` naar je eigen bestanden, of zet `HTTPS=0` en laat de proxy https doen.
+
+Werkt https niet? Dan kun je op de scanpagina nog steeds de knop **Foto** gebruiken: je maakt een foto van de QR-code en de app leest hem uit.
+
+**Tip**: zet de app op je telefoon via *Deel → Zet op beginscherm*. Dan opent hij als een gewone app.
+
+## Eerste keer vullen
+
+1. **Locaties aanmaken** (*Locaties → + Nieuwe locatie*): bijvoorbeeld *Stelling A* en dan *+ Meerdere* voor Plank 1–6. Doe hetzelfde voor kasten en palletboxen.
+2. **Excel importeren** (*Import/export*). Herkende kolommen, in willekeurige volgorde:
+
+   | Kolom | Verplicht | Opmerking |
+   |---|---|---|
+   | Artikelnummer | ja | Dubbele nummers worden samengevoegd |
+   | Benaming | | |
+   | Force element | | De groep waar het artikel bij hoort |
+   | Serienummer | | Eén per rij, of meerdere gescheiden door `,` of `;`. Het artikel wordt dan per stuk gevolgd |
+   | Aantal | | Alleen voor bulk. Zonder deze kolom telt elke rij als 1 |
+   | Locatie | | Pad zoals `Stelling A / Plank 3`. Ontbrekende locaties worden aangemaakt. Leeg = *Nog in te delen* |
+   | Minimum | | Minimumvoorraad voor meldingen |
+
+   Je ziet eerst een **voorbeeld** met meldingen. Pas na **Importeren** wordt er iets opgeslagen. Een voorbeeldbestand kun je in de app downloaden.
+3. **Labels printen**: bij *Locaties* via *Alle labels*, bij *Artikelen* via *Labels* (alles, een force element, of een selectie) en bij een artikel met serienummers via *Serie-labels*. Print de PDF op **100% / werkelijke grootte**.
+4. **Inruimen**: alles zonder locatie staat in *Nog in te delen*. Scan het artikel, kies **Verplaatsen** en scan het label van de plank of box.
+
+## Scanners
+
+- **Telefoon**: open *Scannen* en tik op *Camera*. De camera blijft aan, zodat je achter elkaar artikel en locatie kunt scannen.
+- **USB- of Bluetooth-scanner** (toetsenbord-modus/HID): werkt zonder instellen. De scanner "typt" de code met een Enter erachter. Dat werkt in het zoekveld op de scanpagina, maar ook elders in de app: je springt dan direct naar die code.
+- QR-codes bevatten korte codes (`A00012` = artikel, `L00003` = locatie, `S00045` = serienummer). Daardoor werken ze ook met scanners op een ander toetsenbord-layout. Je kunt ook het artikelnummer of serienummer zelf intypen of scannen, bijvoorbeeld een bestaande barcode van de fabrikant.
+
+## Rollen
+
+| Rol | Mag |
+|---|---|
+| lezer | Alles bekijken, export downloaden, labels printen |
+| gebruiker | + ontvangen, verplaatsen, uitgeven, tellen |
+| beheerder | + artikelen en locaties beheren, Excel-import, serienummers afschrijven |
+| admin | + gebruikers beheren, artikelen verwijderen, database-back-up |
+
+## Back-ups
+
+- Elke dag komt er automatisch een kopie in `data/backups/`. De laatste 14 blijven bewaard (instelbaar met `BACKUP_KEEP`).
+- Een admin kan onder *Import/export* een back-up downloaden.
+- Alles staat in de map `data/`. Kopieer die map naar een andere schijf of NAS-share voor een extra back-up.
+- **Terugzetten**: stop de container, vervang `data/warehouse.db` door een back-up (en verwijder `warehouse.db-wal` en `warehouse.db-shm`), en start opnieuw.
+
+## Bijwerken
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+## Instellingen (omgevingsvariabelen)
+
+| Variabele | Standaard | Betekenis |
+|---|---|---|
+| `DATA_DIR` | `/data` | Database, certificaat en back-ups |
+| `HTTP_PORT` | `8080` | Poort voor http |
+| `HTTPS_PORT` | `8443` | Poort voor https |
+| `HTTPS` | `1` | `0` zet https uit (bijvoorbeeld achter een reverse proxy) |
+| `TLS_HOSTS` | | IP-adressen/namen voor het zelf gemaakte certificaat, komma-gescheiden |
+| `TLS_KEY`, `TLS_CERT` | | Eigen certificaatbestanden |
+| `BACKUP_KEEP` | `14` | Aantal dagelijkse back-ups dat bewaard blijft |
+
+## Ontwikkelen zonder Docker
+
+Vereist Node.js 22.13 of nieuwer (de app gebruikt de ingebouwde SQLite, dus er zijn geen native modules nodig).
+
+```bash
+npm install
+npm start      # http://localhost:8080 en https://localhost:8443
+npm test
+```
+
+Techniek: Node.js + Express, SQLite (`node:sqlite`), een frontend zonder build-stap (`public/`), `html5-qrcode` voor de camera, `pdfkit` + `qrcode` voor labels en `exceljs` voor Excel.
