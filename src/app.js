@@ -465,7 +465,7 @@ function createApp(db) {
     res.json(Object.entries(labels.SHEETS).map(([id, s]) => ({ id, name: s.name })).concat([{ id: 'roll', name: 'Labelprinter: 1 label per pagina (eigen maat)' }]));
   });
 
-  r.get('/labels', lezer, (req, res) => {
+  r.get('/labels', lezer, wrap(async (req, res) => {
     const type = req.query.type;
     const idList = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
     const paths = inv.locationPaths(db);
@@ -505,13 +505,14 @@ function createApp(db) {
     }
     if (!items.length) throw inv.bad('Geen labels geselecteerd');
     if (items.length > 5000) throw inv.bad('Maximaal 5000 labels per keer');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="labels-${type}.pdf"`);
-    labels.buildPdf(items, {
+    const pdf = await labels.buildPdf(items, {
       format: req.query.format, width: req.query.width, height: req.query.height,
       skip: req.query.skip, copies: req.query.copies, border: req.query.border === '1',
-    }).pipe(res);
-  });
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="labels-${type}.pdf"`);
+    res.send(pdf);
+  }));
 
   app.use('/api', r);
   app.use('/api', (_req, res) => res.status(404).json({ error: 'Niet gevonden' }));

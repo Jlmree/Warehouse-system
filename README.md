@@ -115,3 +115,7 @@ npm test
 ```
 
 Techniek: Node.js + Express, SQLite (`node:sqlite`), een frontend zonder build-stap (`public/`), `html5-qrcode` voor de camera, `pdfkit` + `qrcode` voor labels en `exceljs` voor Excel.
+
+## Browser-demo
+
+`npm run build:demo` maakt `demo/dist/demo.html`: één HTML-bestand waarin de hele app (ook de server-code uit `src/`) in de browser draait, met SQLite in het geheugen en voorbeelddata. Dit is alleen bedoeld om uit te proberen. De gegevens blijven in die ene browser en de live camera werkt er niet (gebruik de knop *Foto*).

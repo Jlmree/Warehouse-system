@@ -17,11 +17,16 @@
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #11161d; --card: #1a212b; --text: #e6e9ee; --muted: #98a2b3; --line: #2a3340;
     --primary: #5b8fd1; --primary-2: #77a5df; --ok: #4cc38a; --ok-bg: #12301f; --warn: #f5b942; --warn-bg: #33270e;
     --err: #ff7b72; --err-bg: #3a1614; color-scheme: dark;
   }
+}
+:root[data-theme="dark"] {
+    --bg: #11161d; --card: #1a212b; --text: #e6e9ee; --muted: #98a2b3; --line: #2a3340;
+    --primary: #5b8fd1; --primary-2: #77a5df; --ok: #4cc38a; --ok-bg: #12301f; --warn: #f5b942; --warn-bg: #33270e;
+    --err: #ff7b72; --err-bg: #3a1614; color-scheme: dark;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; }

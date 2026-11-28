@@ -69,11 +69,24 @@ function drawLabel(doc, item, x, y, w, h, { border = false } = {}) {
  *  - border: kaderlijnen tekenen (handig voor proefprint)
  */
 function buildPdf(items, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    const doc = createDoc(items, opts, (d) => {
+      d.on('data', (c) => chunks.push(c));
+      d.on('end', () => resolve(Buffer.concat(chunks)));
+      d.on('error', reject);
+    });
+    doc.end();
+  });
+}
+
+function createDoc(items, opts, attach) {
   const copies = Math.max(1, Math.min(50, Number(opts.copies) || 1));
   const list = [];
   for (const it of items) for (let i = 0; i < copies; i++) list.push(it);
 
   const doc = new PDFDocument({ autoFirstPage: false, margin: 0, info: { Title: 'QR-labels', Creator: 'Warehouse-system' } });
+  attach(doc);
 
   if (opts.format === 'roll') {
     const w = Math.max(15, Math.min(150, Number(opts.width) || 50)) * MM;
@@ -83,7 +96,6 @@ function buildPdf(items, opts = {}) {
       drawLabel(doc, it, 0, 0, w, h, { border: !!opts.border });
     }
     if (!list.length) doc.addPage({ size: [w, h], margin: 0 });
-    doc.end();
     return doc;
   }
 
@@ -100,7 +112,6 @@ function buildPdf(items, opts = {}) {
     drawLabel(doc, it, x, y, s.w * MM, s.h * MM, { border: !!opts.border });
     pos++;
   }
-  doc.end();
   return doc;
 }
 

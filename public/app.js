@@ -3,6 +3,9 @@
 
 // ================================================================ hulpfuncties
 const $ = (sel, root = document) => root.querySelector(sel);
+// In de browser-demo draait de server in de pagina zelf (zie demo/).
+const DEMO = !!window.WMS_DEMO;
+const doFetch = (url, init) => (window.WMS_FETCH || fetch)(url, init);
 const main = () => $('#main');
 
 /** Maak een DOM-element: h('div', {class: 'x', onclick: fn}, 'tekst', kind, ...) */
@@ -37,7 +40,7 @@ async function api(method, url, body, opts = {}) {
   const init = { method, headers: {} };
   if (body instanceof Blob || body instanceof ArrayBuffer) { init.body = body; init.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { init.body = JSON.stringify(body); init.headers['Content-Type'] = 'application/json'; }
-  const r = await fetch('/api' + url, init);
+  const r = await doFetch('/api' + url, init);
   let data = null;
   try { data = await r.json(); } catch { /* geen json */ }
   if (r.status === 401 && !opts.allow401) { state.user = null; go('#/login'); throw new Error('Niet ingelogd'); }
@@ -48,6 +51,26 @@ const GET = (u) => api('GET', u);
 const POST = (u, b) => api('POST', u, b ?? {});
 const PUT = (u, b) => api('PUT', u, b);
 const DEL = (u) => api('DELETE', u);
+
+/** Open of download een bestand dat de server maakt (PDF, Excel). */
+async function openFile(url, filename) {
+  if (!DEMO) {
+    if (filename.endsWith('.pdf')) window.open(url, '_blank');
+    else location.href = url;
+    return;
+  }
+  try {
+    const r = await doFetch(url, { method: 'GET', headers: {} });
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error || `Fout ${r.status}`);
+    const blob = await r.blob();
+    const downloads = await window.claude?.use?.('downloads');
+    if (!downloads) { toast('Downloaden is hier niet beschikbaar', 'err'); return; }
+    await downloads.save({ filename, data: blob });
+  } catch (e) {
+    if (e?.code === 'declined') return;
+    toast(e?.message || 'Downloaden mislukt', 'err');
+  }
+}
 
 let toastTimer;
 function toast(msg, kind = '') {
@@ -150,8 +173,8 @@ async function labelDialog(type, query, count) {
     const o = { format: fmt.value, width: +w.value, height: +hh.value, copies: +copies.value || 1, border: border.checked };
     store.set('labelopts', o);
     const p = new URLSearchParams({ type, ...query, format: o.format, copies: o.copies, skip: skip.value || 0, width: o.width, height: o.height, border: o.border ? 1 : 0 });
-    window.open('/api/labels?' + p.toString(), '_blank');
     closeDialog();
+    openFile('/api/labels?' + p.toString(), `labels-${type}.pdf`);
   };
   dialog(`QR-labels printen${count ? ` (${count})` : ''}`, h('div', { class: 'stack' },
     h('label', { class: 'f' }, h('span', 'Formaat'), fmt), rollBox, sheetBox,
@@ -210,7 +233,7 @@ const scanner = {
 })();
 
 function handleGlobalScan(code) {
-  if (location.hash.startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
+  if (curHash().startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
   else { scanPage.pending = code; go('#/scan'); }
 }
 
@@ -218,7 +241,22 @@ function handleGlobalScan(code) {
 const state = { user: null };
 const routes = [];
 const route = (re, fn) => routes.push([re, fn]);
-const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+let demoRoute = '#/';
+const curHash = () => (DEMO ? demoRoute : location.hash || '#/');
+const go = (hash) => {
+  if (DEMO) { demoRoute = hash; window.scrollTo(0, 0); render(); }
+  else if (location.hash === hash) render();
+  else location.hash = hash;
+};
+// In de demo navigeren we zonder de adresbalk te wijzigen.
+if (DEMO) {
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest?.('a[href^="#"]');
+    if (!a || e.defaultPrevented) return;
+    e.preventDefault();
+    go(a.getAttribute('href'));
+  });
+}
 
 const NAV = [
   { href: '#/', label: 'Overzicht', ic: '🏠' },
@@ -232,7 +270,7 @@ const NAV = [
 ];
 
 function renderNav() {
-  const cur = location.hash || '#/';
+  const cur = curHash();
   const active = (href) => (href === '#/' ? cur === '#/' || cur === '' : cur.startsWith(href)) ? 'active' : '';
   const items = NAV.filter((n) => !n.role || can(n.role));
   put($('#mainnav'), ...items.filter((n) => !n.mobile).map((n) => h('a', { href: n.href, class: active(n.href) }, n.label)));
@@ -242,7 +280,7 @@ function renderNav() {
 }
 
 async function render() {
-  const hash = location.hash || '#/';
+  const hash = curHash();
   if (!hash.startsWith('#/scan')) scanner.stop();
   closeDialog();
   if (!state.user && hash !== '#/login') {
@@ -261,8 +299,11 @@ async function render() {
   }
   put(main(), h('p', 'Pagina niet gevonden.'));
 }
-window.addEventListener('hashchange', render);
-window.addEventListener('DOMContentLoaded', render);
+if (!DEMO) {
+  window.addEventListener('hashchange', render);
+  window.addEventListener('DOMContentLoaded', render);
+}
+window.WMS_RENDER = render;
 
 // ================================================================ inloggen
 route(/^#\/login$/, async () => {
@@ -362,7 +403,7 @@ route(/^#\/scan$/, async () => {
   const photoBtn = h('button', { type: 'button', onclick: () => photoInput.click() }, '🖼️ Foto');
   const reader = h('div', { id: 'reader' });
   const panel = h('div');
-  const secure = window.isSecureContext;
+  const secure = window.isSecureContext && !DEMO;
 
   const setCam = async (on) => {
     try {
@@ -414,7 +455,8 @@ route(/^#\/scan$/, async () => {
     put(panel);
     if (flow.stage === 'start') {
       panel.append(h('p', { class: 'hint' }, expectText()));
-      if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
+      if (DEMO) panel.append(h('div', { class: 'notice small' }, 'In deze demo werkt de live camera niet. Tik op "Foto" om een QR-label te fotograferen, of typ een code, bijvoorbeeld A00001 (artikel) of L00002 (locatie).'));
+      else if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
       flow.expect = 'start';
       return;
     }
@@ -968,14 +1010,15 @@ route(/^#\/import$/, async () => {
     h('div', { class: 'card' },
       h('h2', { style: 'margin-top:0' }, '⬇️ Exporteren'),
       h('p', { class: 'small muted' }, 'Excel met tabbladen Artikelen, Voorraad per locatie, Serienummers, Locaties en Historie.'),
-      h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/api/export' }, 'Download voorraad (.xlsx)'), h('a', { class: 'btn', href: '/api/export?history=0' }, 'Zonder historie'),
-        can('admin') ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => openFile('/api/export', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Download voorraad (.xlsx)'),
+        h('button', { onclick: () => openFile('/api/export?history=0', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Zonder historie'),
+        can('admin') && !DEMO ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
     can('beheerder') ? h('div', { class: 'card stack' },
       h('h2', { style: 'margin-top:0' }, '⬆️ Importeren'),
       h('p', { class: 'small' }, 'Kolommen die herkend worden: ', h('b', 'Artikelnummer'), ' (verplicht), Benaming, Force element, Serienummer, Aantal, Locatie, Minimum. ',
         'Dubbele artikelnummers worden samengevoegd. Rijen met een serienummer worden per stuk gevolgd. Zonder kolom Aantal telt elke rij als 1. ',
         'Zonder locatie komt alles in "Nog in te delen"; daarna verplaats je het met scannen.'),
-      h('p', h('a', { href: '/api/import/template' }, 'Voorbeeldbestand downloaden')),
+      h('p', h('button', { class: 'link', onclick: () => openFile('/api/import/template', 'import-voorbeeld.xlsx') }, 'Voorbeeldbestand downloaden')),
       file, h('p', { class: 'hint' }, 'Je krijgt eerst een voorbeeld te zien; pas na "Importeren" wordt er iets opgeslagen.'),
       out) : null);
 });
