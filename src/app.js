@@ -5,6 +5,7 @@ const auth = require('./auth');
 const inv = require('./inventory');
 const excel = require('./excel');
 const labels = require('./labels');
+const QRCode = require('qrcode');
 
 const LOCATION_TYPES = ['ruimte', 'stelling', 'plank', 'palletbox', 'kast', 'vak', 'overig'];
 
@@ -459,6 +460,16 @@ function createApp(db) {
       fs.rm(path.dirname(tmp), { recursive: true, force: true }, () => {});
     });
   });
+
+  // Losse QR-code als SVG, om op het scherm te tonen
+  r.get('/qr/:code', lezer, wrap(async (req, res) => {
+    const code = str(req.params.code, 100);
+    if (!code) throw inv.bad('Lege code');
+    const svg = await QRCode.toString(code, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(svg);
+  }));
 
   // ------------------------------------------------------------ labels
   r.get('/labels/formats', lezer, (_req, res) => {

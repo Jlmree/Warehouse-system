@@ -154,6 +154,29 @@ function formDialog(title, fields, onSave, saveText = 'Opslaan') {
   setTimeout(() => Object.values(inputs)[0]?.focus(), 50);
 }
 
+// ================================================================ QR-codes op het scherm
+const qrCache = new Map();
+/** Toon de QR-code van een code (A00001, L00002, S00003) als afbeelding. */
+function qrBox(code, size = 120) {
+  const box = h('div', { class: 'qr', style: `width:${size}px;height:${size}px`, title: code });
+  const load = qrCache.get(code) || doFetch('/api/qr/' + encodeURIComponent(code), { method: 'GET', headers: {} })
+    .then((r) => (r.ok ? r.text() : ''));
+  qrCache.set(code, load);
+  load.then((svg) => {
+    if (!svg.trim().startsWith('<svg')) return;
+    const img = new Image();
+    img.alt = `QR-code ${code}`;
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    put(box, img);
+  }).catch(() => {});
+  return box;
+}
+
+function qrCard(code, title, sub) {
+  return h('div', { class: 'qrcard' }, qrBox(code, 132), h('div', { class: 'qrtext' },
+    h('div', { class: 'mono', style: 'font-weight:700' }, code), h('div', { class: 'small' }, title), sub ? h('div', { class: 'muted small' }, sub) : null));
+}
+
 // ================================================================ labels
 let labelFormats = null;
 async function labelDialog(type, query, count) {
@@ -264,6 +287,7 @@ const NAV = [
   { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
   { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
   { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
+  { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
   { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
   { href: '#/gebruikers', label: 'Gebruikers', ic: '👥', desktop: true, role: 'admin' },
   { href: '#/meer', label: 'Meer', ic: '☰', mobile: true },
@@ -365,6 +389,7 @@ route(/^#\/?$/, async () => {
 
 route(/^#\/meer$/, async () => {
   put(main(), h('h1', 'Meer'), h('div', { class: 'card tight list' },
+    h('a', { href: '#/qr' }, h('div', { class: 'main t' }, '▦ QR-codes bekijken en printen')),
     h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
     h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
     can('admin') ? h('a', { href: '#/gebruikers' }, h('div', { class: 'main t' }, '👥 Gebruikers')) : null,
@@ -807,7 +832,7 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, a.name),
       can('beheerder') ? h('button', { onclick: () => editArticle(a) }, '✏️ Bewerken') : null,
       h('button', { onclick: () => labelDialog('articles', { ids: a.id }, 1) }, '🏷️ Label')),
-    h('div', { class: 'card' }, h('div', { class: 'formgrid small' },
+    h('div', { class: 'card detailcard' }, qrBox(a.code, 120), h('div', { class: 'formgrid small grow' },
       h('div', h('div', { class: 'muted' }, 'Artikelnummer'), h('b', a.article_number)),
       h('div', h('div', { class: 'muted' }, 'Force element'), h('b', a.force_element || '—')),
       h('div', h('div', { class: 'muted' }, 'Totaal op voorraad'), h('b', `${a.total} ${a.unit}`), a.min_stock > 0 ? h('span', { class: `badge ${a.total < a.min_stock ? 'err' : 'ok'}`, style: 'margin-left:6px' }, `min ${a.min_stock}`) : null),
@@ -845,6 +870,7 @@ function editSerial(s) {
     { name: 'serial_number', label: 'Serienummer', value: s.serial_number },
     { name: 'notes', label: 'Opmerking', type: 'textarea', value: s.notes },
   ], async (v) => { await PUT(`/serials/${s.id}`, v); toast('Opgeslagen', 'ok'); render(); });
+  $('#dialog .db').prepend(h('div', { class: 'center', style: 'margin-bottom:10px' }, h('div', { style: 'display:inline-block' }, qrBox(s.code, 140)), h('div', { class: 'mono small' }, s.code)));
   if (s.status === 'op_voorraad') {
     $('#dialog .df').prepend(h('button', { class: 'danger', onclick: async () => {
       closeDialog();
@@ -934,7 +960,11 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
       h('button', { onclick: () => labelDialog('locations', { ids: l.id }, 1) }, '🏷️ Label'),
       l.children.length ? h('button', { onclick: () => labelDialog('locations', { tree: l.id }) }, '🏷️ Met sublocaties') : null),
-    h('div', { class: 'muted small', style: 'margin:-6px 0 10px' }, `${l.type} · `, h('span', { class: 'mono' }, l.code), l.notes ? ` · ${l.notes}` : ''),
+    h('div', { class: 'card detailcard' }, qrBox(l.code, 120), h('div', { class: 'small grow' },
+      h('div', h('span', { class: 'muted' }, 'Soort: '), h('b', l.type)),
+      h('div', h('span', { class: 'muted' }, 'QR-code: '), h('b', { class: 'mono' }, l.code)),
+      h('div', h('span', { class: 'muted' }, 'Pad: '), l.path),
+      l.notes ? h('div', h('span', { class: 'muted' }, 'Opmerking: '), l.notes) : null)),
     can('beheerder') ? h('div', { class: 'row', style: 'margin-bottom:12px' },
       h('button', { onclick: () => editLocation(null, l.id) }, '+ Sublocatie'),
       h('button', { onclick: () => bulkLocations(l) }, '+ Meerdere (Plank 1–n)'),
@@ -952,6 +982,40 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
     h('h2', 'Historie'),
     hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
   );
+});
+
+// ================================================================ QR-overzicht
+route(/^#\/qr$/, async () => {
+  const tab = store.get('qrtab', 'locaties');
+  const grid = h('div', { class: 'qrgrid' });
+  const q = h('input', { type: 'search', placeholder: 'Filter…' });
+  const tabs = h('div', { class: 'row' });
+  let items = [];
+  const drawGrid = () => {
+    const t = q.value.toLowerCase();
+    const shown = items.filter((i) => !t || `${i.code} ${i.title} ${i.sub}`.toLowerCase().includes(t)).slice(0, 300);
+    put(grid, shown.map((i) => h('a', { href: i.href, style: 'color:inherit;text-decoration:none' }, qrCard(i.code, i.title, i.sub))),
+      !shown.length ? h('p', { class: 'muted' }, 'Niets gevonden.') : null);
+  };
+  const load = async (which) => {
+    store.set('qrtab', which);
+    put(tabs, ['locaties', 'artikelen'].map((w) => h('button', { class: w === which ? 'primary' : '', onclick: () => load(w) }, w === 'locaties' ? 'Locaties' : 'Artikelen')),
+      h('span', { class: 'spacer' }),
+      h('button', { onclick: () => labelDialog(which === 'locaties' ? 'locations' : 'articles', { all: 1 }, items.length) }, '🏷️ Alles als PDF printen'));
+    if (which === 'locaties') {
+      const { rows } = await GET('/locations');
+      items = rows.map((l) => ({ code: l.code, title: l.name, sub: l.path.includes(' › ') ? l.path.slice(0, l.path.lastIndexOf(' › ')) : l.type, href: `#/locatie/${l.id}` }));
+    } else {
+      const r = await GET('/articles?limit=500');
+      items = r.rows.map((a) => ({ code: a.code, title: a.name, sub: `${a.article_number}${a.force_element ? ' · ' + a.force_element : ''}`, href: `#/artikel/${a.id}` }));
+    }
+    drawGrid();
+  };
+  q.addEventListener('input', debounce(drawGrid, 150));
+  put(main(), h('h1', 'QR-codes'),
+    h('p', { class: 'muted small' }, 'Elke locatie en elk artikel heeft een eigen QR-code. Scan ze met de knop Scannen. Om ze op stickers te printen gebruik je "Alles als PDF printen".'),
+    h('div', { class: 'card stack' }, tabs, q), grid);
+  load(tab);
 });
 
 // ================================================================ historie
