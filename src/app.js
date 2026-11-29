@@ -5,6 +5,7 @@ const auth = require('./auth');
 const inv = require('./inventory');
 const excel = require('./excel');
 const labels = require('./labels');
+const stocktake = require('./stocktake');
 const QRCode = require('qrcode');
 
 const LOCATION_TYPES = ['ruimte', 'stelling', 'plank', 'palletbox', 'kast', 'vak', 'overig'];
@@ -82,8 +83,18 @@ function createApp(db) {
   const userFes = db.prepare('SELECT fe_id FROM user_force_elements WHERE user_id = ?');
   r.get('/users', admin, (_req, res) => {
     res.json(db.prepare('SELECT id, username, display_name, role, active, created_at FROM users ORDER BY username').all()
-      .map((u) => ({ ...u, fes: userFes.all(u.id).map((x) => x.fe_id) })));
+      .map((u) => ({ ...u, fes: userFes.all(u.id).map((x) => x.fe_id), manages: db.prepare('SELECT id FROM force_elements WHERE manager_id = ?').all(u.id).map((x) => x.id) })));
   });
+
+  /** Maak een gebruiker beheerder van deze force elements (elk force element heeft er één). */
+  function setUserManages(userId, role, feIds) {
+    if (!Array.isArray(feIds)) return;
+    const ids = [...new Set(feIds.map(Number).filter(Boolean))];
+    if (ids.length && role === 'lezer') throw inv.bad('Een lezer kan geen beheerder van een force element zijn');
+    for (const id of ids) inv.feIdOf(db, id);
+    db.prepare('UPDATE force_elements SET manager_id = NULL WHERE manager_id = ?').run(userId);
+    for (const id of ids) db.prepare('UPDATE force_elements SET manager_id = ? WHERE id = ?').run(userId, id);
+  }
 
   /** Zet de force elements waarin een gebruiker mag werken (leeg = alle). */
   function setUserFes(userId, feIds) {
@@ -106,6 +117,7 @@ function createApp(db) {
     const id = db.prepare('INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)')
       .run(username, str(req.body.displayName, 80) || username, auth.hashPassword(pw), role).lastInsertRowid;
     setUserFes(Number(id), req.body.feIds);
+    setUserManages(Number(id), role, req.body.manages);
     res.json({ id: Number(id) });
   });
 
@@ -123,16 +135,20 @@ function createApp(db) {
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(auth.hashPassword(String(req.body.password)), u.id);
     }
     setUserFes(u.id, req.body.feIds);
+    setUserManages(u.id, role, req.body.manages);
+    if (role === 'lezer') db.prepare('UPDATE force_elements SET manager_id = NULL WHERE manager_id = ?').run(u.id);
     if (!active || req.body.password) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
     res.json({ ok: true });
   });
 
   // ------------------------------------------------------------ overzicht
-  r.get('/dashboard', lezer, (_req, res) => {
+  r.get('/dashboard', lezer, (req, res) => {
     const paths = inv.locationPaths(db);
     const counts = {
       articles: db.prepare('SELECT COUNT(*) n FROM articles').get().n,
-      locations: db.prepare('SELECT COUNT(*) n FROM locations').get().n,
+      locations: db.prepare(`SELECT COUNT(*) n FROM locations WHERE NOT (parent_id IS NULL AND name = '${inv.ISSUED_LOCATION}')`).get().n,
+      onderweg: db.prepare(`SELECT COALESCE(SUM(st.quantity),0) n FROM stock st JOIN locations l ON l.id = st.location_id WHERE l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}'`).get().n
+        + db.prepare(`SELECT COUNT(*) n FROM serial_items s JOIN locations l ON l.id = s.location_id WHERE s.status = 'op_voorraad' AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}'`).get().n,
       bulkUnits: db.prepare('SELECT COALESCE(SUM(quantity),0) n FROM stock').get().n,
       serialsInStock: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'op_voorraad'").get().n,
       serialsIssued: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven'").get().n,
@@ -140,7 +156,19 @@ function createApp(db) {
     const low = db.prepare(`SELECT * FROM (SELECT a.id, a.article_number, a.name, a.min_stock, ${inv.TOTAL_SQL} AS total
       FROM articles a WHERE a.min_stock > 0) WHERE total < min_stock ORDER BY (total * 1.0 / min_stock), article_number LIMIT 100`).all();
     const recent = movementsQuery({ limit: 15 }).map((m) => withPaths(m, paths));
-    res.json({ counts, low, recent });
+    // Onder de norm, per force element
+    const fen = feNames();
+    const belowNorm = normStatus().filter((x) => x.have < x.norm).map((x) => ({ ...x, fe: fen.get(x.fe_id) || '' }))
+      .sort((x, y) => x.fe.localeCompare(y.fe, 'nl', { numeric: true }) || (x.have / x.norm) - (y.have / y.norm));
+    // Afgewezen zendingen (14 dagen) voor de force elements van deze gebruiker (magazijnbeheerder: alle)
+    const mine = isBoss(req) ? null : new Set([...(req.user.managedFes || []), ...(req.user.fes || [])]);
+    const rejected = db.prepare(`SELECT m.id, m.created_at, m.quantity, m.fe_id, m.to_fe_id, m.note, m.to_location_id, a.id AS article_id, a.article_number, a.name, s.serial_number,
+        COALESCE(NULLIF(u.display_name, ''), u.username) AS username
+      FROM movements m JOIN articles a ON a.id = m.article_id LEFT JOIN serial_items s ON s.id = m.serial_item_id LEFT JOIN users u ON u.id = m.user_id
+      WHERE m.type = 'verplaatsing' AND m.note LIKE 'Afgewezen%' AND m.created_at >= datetime('now', '-14 days') ORDER BY m.id DESC LIMIT 30`).all()
+      .filter((m) => !mine || mine.has(m.to_fe_id))
+      .map((m) => ({ ...m, by_fe: fen.get(m.fe_id) || '', to_fe: fen.get(m.to_fe_id) || '', location: paths.get(m.to_location_id) || '' }));
+    res.json({ counts, low, belowNorm, rejected, recent });
   });
 
   // ------------------------------------------------------------ artikelen
@@ -152,17 +180,35 @@ function createApp(db) {
       + (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'op_voorraad') AS units,
     (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'uitgegeven') AS issued`;
   r.get('/force-elements', lezer, (_req, res) => {
-    const rows = db.prepare(`SELECT f.*, ${FE_STATS} FROM force_elements f`).all()
+    const rows = db.prepare(`SELECT f.*, ${FE_STATS},
+        (SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = f.manager_id) AS manager,
+        (SELECT COALESCE(SUM(st.quantity), 0) FROM stock st JOIN locations l ON l.id = st.location_id WHERE st.fe_id = f.id AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}')
+          + (SELECT COUNT(*) FROM serial_items s JOIN locations l ON l.id = s.location_id WHERE s.fe_id = f.id AND s.status = 'op_voorraad' AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}') AS incoming
+      FROM force_elements f`).all()
       .sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
     const none = db.prepare(`SELECT 0 AS id, '' AS name, ${FE_STATS.replace(/f\.id/g, '0')}`).get();
     res.json({ rows, none });
+  });
+
+  /** Beheerder van een force element: een actieve gebruiker die mag muteren (geen lezer). */
+  const managerOf = (v) => {
+    const id = idOrNull(v);
+    if (!id) return null;
+    const u = db.prepare('SELECT role, active FROM users WHERE id = ?').get(id);
+    if (!u || !u.active) throw inv.bad('Gebruiker niet gevonden');
+    if (u.role === 'lezer') throw inv.bad('Een lezer kan geen beheerder van een force element zijn. Geef hem eerst de rol Gebruiker.');
+    return id;
+  };
+  r.get('/users/options', beheerder, (_req, res) => {
+    res.json(db.prepare("SELECT id, username, display_name, role FROM users WHERE active = 1 AND role != 'lezer' ORDER BY COALESCE(NULLIF(display_name, ''), username)").all());
   });
 
   r.post('/force-elements', beheerder, (req, res) => {
     const name = str(req.body.name, 100);
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ?').get(name)) throw inv.bad('Dit force element bestaat al');
-    const id = Number(db.prepare('INSERT INTO force_elements (name, notes) VALUES (?, ?)').run(name, str(req.body.notes, 1000)).lastInsertRowid);
+    const id = Number(db.prepare('INSERT INTO force_elements (name, notes, manager_id) VALUES (?, ?, ?)').run(name, str(req.body.notes, 1000), managerOf(req.body.manager_id)).lastInsertRowid);
+    ensureFeRecipients();
     res.json({ id });
   });
 
@@ -173,7 +219,17 @@ function createApp(db) {
     const name = req.body.name != null ? str(req.body.name, 100) : f.name;
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ? AND id != ?').get(name, id)) throw inv.bad('Dit force element bestaat al');
-    db.prepare('UPDATE force_elements SET name = ?, notes = ? WHERE id = ?').run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, id);
+    db.tx(() => {
+      db.prepare('UPDATE force_elements SET name = ?, notes = ?, manager_id = ? WHERE id = ?')
+        .run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, req.body.manager_id !== undefined ? managerOf(req.body.manager_id) : f.manager_id, id);
+      if (name !== f.name && !db.prepare('SELECT 1 FROM recipients WHERE name = ? AND name != ?').get(name, f.name)) {
+        // De ontvanger met dezelfde naam gaat mee, met uitgegeven spullen en historie
+        db.prepare("UPDATE recipients SET name = ? WHERE name = ? AND kind = 'force element'").run(name, f.name);
+        db.prepare("UPDATE serial_items SET issued_to = ? WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").run(name, f.name);
+        db.prepare('UPDATE movements SET issued_to = ? WHERE issued_to = ? COLLATE NOCASE').run(name, f.name);
+      }
+    });
+    ensureFeRecipients();
     res.json({ ok: true });
   });
 
@@ -187,10 +243,112 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
+  // ------------------------------------------------------------ ontvangers (aan wie wordt uitgegeven)
+  const KINDS = ['force element', 'persoon', 'ploeg', 'eenheid', 'overig'];
+  /** Elk force element is ook een ontvanger (met eigen QR-code), want uitgeven gaat vaak naar een ander force element. */
+  const ensureFeRecipients = () => {
+    const missing = db.prepare("SELECT name FROM force_elements f WHERE NOT EXISTS (SELECT 1 FROM recipients r WHERE r.name = f.name)").all();
+    if (!missing.length) return;
+    db.tx(() => {
+      for (const f of missing) {
+        const nid = Number(db.prepare("INSERT INTO recipients (name, kind) VALUES (?, 'force element')").run(f.name).lastInsertRowid);
+        db.assignCode('recipients', nid);
+      }
+    });
+  };
+  const recipientOf = (id) => {
+    const p = db.prepare('SELECT * FROM recipients WHERE id = ?').get(Number(id));
+    if (!p) throw inv.notFound('Ontvanger niet gevonden');
+    return p;
+  };
+  const recipientDetail = (id) => {
+    const p = recipientOf(id);
+    const fen = feNames();
+    p.serials = db.prepare(`SELECT s.id, s.serial_number, s.fe_id, a.id AS article_id, a.article_number, a.name FROM serial_items s
+      JOIN articles a ON a.id = s.article_id WHERE s.status = 'uitgegeven' AND s.issued_to = ? COLLATE NOCASE ORDER BY a.article_number, s.serial_number`).all(p.name)
+      .map((x) => ({ ...x, fe: fen.get(x.fe_id) || '' }));
+    const fe = p.kind === 'force element' ? db.prepare('SELECT id FROM force_elements WHERE name = ?').get(p.name) : null;
+    if (fe) {
+      // Force element: wat er aan dit force element is uitgegeven en nog op "Uitgegeven" ligt
+      const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(inv.ISSUED_LOCATION);
+      p.fe_id = fe.id;
+      p.serials = out ? db.prepare(`SELECT s.id, s.serial_number, s.fe_id, a.id AS article_id, a.article_number, a.name FROM serial_items s
+        JOIN articles a ON a.id = s.article_id WHERE s.status = 'op_voorraad' AND s.location_id = ? AND s.fe_id = ? ORDER BY a.article_number, s.serial_number`).all(out.id, fe.id)
+        .map((x) => ({ ...x, fe: p.name })) : [];
+      p.totals = out ? db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit, st.quantity, (SELECT MAX(created_at) FROM movements m WHERE m.article_id = a.id AND m.type = 'uitgifte' AND m.to_fe_id = ?) AS last
+        FROM stock st JOIN articles a ON a.id = st.article_id WHERE st.location_id = ? AND st.fe_id = ? AND st.quantity > 0 ORDER BY a.article_number`).all(fe.id, out.id, fe.id) : [];
+      return p;
+    }
+    // In bezit zonder serienummer: uitgegeven min retour
+    p.totals = db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit,
+        SUM(CASE WHEN m.type = 'uitgifte' THEN m.quantity ELSE -m.quantity END) AS quantity, MAX(m.created_at) AS last FROM movements m
+      JOIN articles a ON a.id = m.article_id WHERE m.type IN ('uitgifte','retour') AND m.issued_to = ? COLLATE NOCASE AND m.serial_item_id IS NULL AND m.to_fe_id IS NULL
+      GROUP BY a.id HAVING quantity > 0 ORDER BY last DESC`).all(p.name);
+    return p;
+  };
+  r.get('/recipients', lezer, (_req, res) => {
+    ensureFeRecipients();
+    const rows = db.prepare(`SELECT p.*,
+      (SELECT COUNT(*) FROM serial_items s WHERE s.status = 'uitgegeven' AND s.issued_to = p.name COLLATE NOCASE) AS serials_out,
+      (SELECT COUNT(*) FROM movements m WHERE m.type = 'uitgifte' AND m.issued_to = p.name COLLATE NOCASE) AS issues
+      FROM recipients p`).all().sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+    // Namen uit eerdere uitgiftes die nog geen ontvanger zijn
+    const unknown = db.prepare(`SELECT issued_to AS name, COUNT(*) AS issues FROM movements
+      WHERE type = 'uitgifte' AND issued_to != '' AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.name = movements.issued_to)
+      GROUP BY issued_to COLLATE NOCASE ORDER BY issues DESC LIMIT 50`).all();
+    res.json({ rows, unknown, kinds: KINDS });
+  });
+  r.get('/recipients/:id', lezer, (req, res) => res.json(recipientDetail(req.params.id)));
+  const recipientBody = (req, old = {}) => {
+    const name = req.body.name != null ? str(req.body.name, 120) : old.name;
+    if (!name) throw inv.bad('Naam is verplicht');
+    const kind = KINDS.includes(req.body.kind) ? req.body.kind : (old.kind || 'persoon');
+    return { name, kind, notes: req.body.notes != null ? str(req.body.notes, 500) : (old.notes || ''), active: req.body.active != null ? (req.body.active ? 1 : 0) : (old.active ?? 1) };
+  };
+  r.post('/recipients', beheerder, (req, res) => {
+    const b = recipientBody(req);
+    if (db.prepare('SELECT 1 FROM recipients WHERE name = ?').get(b.name)) throw inv.bad('Deze ontvanger bestaat al');
+    const id = db.tx(() => {
+      const nid = Number(db.prepare('INSERT INTO recipients (name, kind, notes, active) VALUES (?, ?, ?, ?)').run(b.name, b.kind, b.notes, b.active).lastInsertRowid);
+      db.assignCode('recipients', nid);
+      return nid;
+    });
+    res.json({ id });
+  });
+  r.put('/recipients/:id', beheerder, (req, res) => {
+    const p = recipientOf(req.params.id);
+    const b = recipientBody(req, p);
+    if (db.prepare('SELECT 1 FROM recipients WHERE name = ? AND id != ?').get(b.name, p.id)) throw inv.bad('Deze ontvanger bestaat al');
+    db.tx(() => {
+      db.prepare('UPDATE recipients SET name = ?, kind = ?, notes = ?, active = ? WHERE id = ?').run(b.name, b.kind, b.notes, b.active, p.id);
+      if (b.name !== p.name) {
+        // Naam aangepast: uitgegeven spullen en historie volgen mee
+        db.prepare("UPDATE serial_items SET issued_to = ? WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").run(b.name, p.name);
+        db.prepare("UPDATE movements SET issued_to = ? WHERE issued_to = ? COLLATE NOCASE").run(b.name, p.name);
+      }
+    });
+    res.json({ ok: true });
+  });
+  r.delete('/recipients/:id', beheerder, (req, res) => {
+    const p = recipientOf(req.params.id);
+    const out = db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").get(p.name).n;
+    if (out) throw inv.bad(`${p.name} heeft nog ${out} serienummer${out === 1 ? '' : 's'} in bezit. Zet de ontvanger op inactief in plaats van verwijderen.`);
+    db.prepare('DELETE FROM recipients WHERE id = ?').run(p.id);
+    res.json({ ok: true });
+  });
+
   /**
    * Vergelijk force elements: per artikel het aantal in elk gekozen force element.
    * ids=1,2,3 (leeg = alle). Alleen artikelen die in minstens één ervan voorkomen.
    */
+  /** Per (artikel, force element) met een norm: wat er is (alle plekken, ook Onderweg) tegenover de norm. */
+  function normStatus() {
+    return db.prepare(`SELECT n.article_id, n.fe_id, n.quantity AS norm, a.article_number, a.name, a.unit,
+        (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = n.article_id AND st.fe_id = n.fe_id)
+        + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = n.article_id AND s.fe_id = n.fe_id AND s.status = 'op_voorraad') AS have
+      FROM fe_norms n JOIN articles a ON a.id = n.article_id WHERE n.quantity > 0`).all();
+  }
+
   r.get('/force-elements/compare', lezer, (req, res) => {
     let fes = db.prepare('SELECT id, name FROM force_elements').all();
     const ids = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
@@ -205,14 +363,22 @@ function createApp(db) {
     };
     for (const x of db.prepare('SELECT article_id, fe_id, SUM(quantity) q FROM stock GROUP BY article_id, fe_id').all()) addQ(x.article_id, x.fe_id, x.q);
     for (const x of db.prepare("SELECT article_id, fe_id, COUNT(*) q FROM serial_items WHERE status = 'op_voorraad' GROUP BY article_id, fe_id").all()) addQ(x.article_id, x.fe_id, x.q);
+    const norms = new Map();
+    for (const n of db.prepare('SELECT article_id, fe_id, quantity FROM fe_norms WHERE quantity > 0').all()) {
+      if (!norms.has(n.article_id)) norms.set(n.article_id, {});
+      norms.get(n.article_id)[n.fe_id] = n.quantity;
+    }
     const arts = db.prepare('SELECT id, code, article_number, name, unit, serial_tracked FROM articles').all();
-    const rows = arts.filter((a) => per.has(a.id)).map((a) => {
-      const q = {};
-      for (const f of fes) q[f.id] = per.get(a.id)[f.id] || 0;
+    const rows = arts.filter((a) => per.has(a.id) || norms.has(a.id)).map((a) => {
+      const q = {}; const norm = {};
+      for (const f of fes) { q[f.id] = per.get(a.id)?.[f.id] || 0; norm[f.id] = norms.get(a.id)?.[f.id] ?? null; }
       const vals = Object.values(q);
-      return { ...a, q, max: Math.max(...vals), min: Math.min(...vals) };
-    }).sort((x, y) => x.article_number.localeCompare(y.article_number, 'nl', { numeric: true }));
-    res.json({ fes, rows, differences: rows.filter((x) => x.max !== x.min).length });
+      // Verschil: tegenover de norm als die er is, anders tegenover het hoogste aantal
+      const short = fes.some((f) => (norm[f.id] != null ? q[f.id] !== norm[f.id] : q[f.id] !== Math.max(...vals)));
+      return { ...a, q, norm, max: Math.max(...vals), min: Math.min(...vals), diff: short };
+    }).filter((x) => fes.some((f) => x.q[f.id] || x.norm[f.id]))
+      .sort((x, y) => x.article_number.localeCompare(y.article_number, 'nl', { numeric: true }));
+    res.json({ fes, rows, differences: rows.filter((x) => x.diff).length });
   });
 
   r.get('/articles', lezer, (req, res) => {
@@ -242,7 +408,10 @@ function createApp(db) {
       (SELECT COUNT(*) FROM stock st WHERE st.article_id = a.id) + (SELECT COUNT(DISTINCT location_id) FROM serial_items s WHERE s.article_id = a.id AND s.status = 'op_voorraad') AS location_count
       FROM articles a ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
     sql = sql.replace(/LIKE \?/g, "LIKE ? ESCAPE '\\'");
-    if (req.query.low === '1') sql = `SELECT * FROM (${sql}) WHERE min_stock > 0 AND total < min_stock`;
+    if (req.query.low === '1') {
+      sql = `SELECT * FROM (${sql}) x WHERE (min_stock > 0 AND total < min_stock) OR EXISTS (SELECT 1 FROM fe_norms n WHERE n.article_id = x.id AND n.quantity > 0 AND n.quantity >
+        (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = n.article_id AND st.fe_id = n.fe_id) + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = n.article_id AND s.fe_id = n.fe_id AND s.status = 'op_voorraad'))`;
+    }
     const total = db.prepare(`SELECT COUNT(*) n FROM (${sql})`).get(...params).n;
     const limit = Math.min(500, Number(req.query.limit) || 100);
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -278,8 +447,12 @@ function createApp(db) {
     // Totaal per force element
     const perFe = new Map();
     for (const s of a.stock) perFe.set(s.fe_id, (perFe.get(s.fe_id) || 0) + s.quantity);
-    a.perFe = [...perFe].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }))
+    const normOf = new Map(db.prepare('SELECT fe_id, quantity FROM fe_norms WHERE article_id = ?').all(a.id).map((n) => [n.fe_id, n.quantity]));
+    for (const f of normOf.keys()) if (!perFe.has(f)) perFe.set(f, 0);
+    a.perFe = [...perFe].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity, norm: normOf.get(fe_id) ?? null }))
       .sort((x, y) => (x.fe || '~').localeCompare(y.fe || '~', 'nl', { numeric: true }));
+    a.norms = [...normOf].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }));
+    a.outstanding = a.serial_tracked ? [] : inv.outstanding(db, a.id).map((o) => ({ ...o, fe: fen.get(o.fe_id) || '' }));
     return a;
   }
 
@@ -299,6 +472,18 @@ function createApp(db) {
     return f;
   }
 
+  /** norms: { feId: aantal } — 0 of leeg = geen norm. */
+  function saveNorms(articleId, norms) {
+    if (!norms || typeof norms !== 'object') return;
+    for (const [k, v] of Object.entries(norms)) {
+      const fe = inv.feIdOf(db, k);
+      if (!fe) continue;
+      const q = v === '' || v == null ? 0 : inv.int(v, 'Norm');
+      if (q > 0) db.prepare('INSERT INTO fe_norms (article_id, fe_id, quantity) VALUES (?, ?, ?) ON CONFLICT (article_id, fe_id) DO UPDATE SET quantity = excluded.quantity').run(articleId, fe, q);
+      else db.prepare('DELETE FROM fe_norms WHERE article_id = ? AND fe_id = ?').run(articleId, fe);
+    }
+  }
+
   r.post('/articles', beheerder, (req, res) => {
     const f = articleFields(req.body);
     if (db.prepare('SELECT 1 FROM articles WHERE article_number = ?').get(f.article_number)) throw inv.bad('Artikelnummer bestaat al');
@@ -306,6 +491,7 @@ function createApp(db) {
       const nid = Number(db.prepare(`INSERT INTO articles (article_number, name, description, unit, min_stock, serial_tracked)
         VALUES (?, ?, ?, ?, ?, ?)`).run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked).lastInsertRowid);
       db.assignCode('articles', nid);
+      saveNorms(nid, req.body.norms);
       return nid;
     });
     res.json({ id });
@@ -324,8 +510,11 @@ function createApp(db) {
         ? 'Er ligt nog bulkvoorraad van dit artikel; geef die eerst uit of tel naar 0 voordat je serienummers aanzet'
         : 'Dit artikel heeft al serienummers; je kunt het niet terugzetten naar bulk');
     }
-    db.prepare(`UPDATE articles SET article_number = ?, name = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
-      .run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+    db.tx(() => {
+      db.prepare(`UPDATE articles SET article_number = ?, name = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
+        .run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+      saveNorms(a.id, req.body.norms);
+    });
     res.json({ ok: true });
   });
 
@@ -369,8 +558,10 @@ function createApp(db) {
       (SELECT COUNT(*) FROM stock st WHERE st.location_id = l.id) AS bulk_lines,
       (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.location_id = l.id) AS bulk_units,
       (SELECT COUNT(*) FROM serial_items s WHERE s.location_id = l.id AND s.status = 'op_voorraad') AS serial_count,
-      (SELECT COUNT(*) FROM locations c WHERE c.parent_id = l.id) AS child_count
-      FROM locations l`).all().map((l) => ({ ...l, path: paths.get(l.id) }));
+      (SELECT COUNT(*) FROM locations c WHERE c.parent_id = l.id) AS child_count,
+      (SELECT GROUP_CONCAT(fe_id) FROM (SELECT fe_id FROM stock WHERE location_id = l.id AND quantity > 0
+         UNION SELECT fe_id FROM serial_items WHERE location_id = l.id AND status = 'op_voorraad')) AS fe_list
+      FROM locations l`).all().map(({ fe_list: fl, ...l }) => ({ ...l, path: paths.get(l.id), fes: fl ? String(fl).split(',').map(Number) : [] }));
     rows.sort((a, b) => a.path.localeCompare(b.path, 'nl', { numeric: true }));
     res.json({ types: LOCATION_TYPES, rows });
   });
@@ -410,12 +601,36 @@ function createApp(db) {
     }
   }
 
-  r.post('/locations', beheerder, (req, res) => {
+  // Locaties beheren: beheerder/admin, of de beheerder van een force element.
+  // Die laatste niet waar materiaal van een ander force element ligt.
+  const isBoss = (req) => req.user.role === 'admin' || req.user.role === 'beheerder';
+  const locEditor = (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Niet ingelogd' });
+    if (isBoss(req) || req.user.managedFes?.length) return next();
+    return res.status(403).json({ error: 'Onvoldoende rechten' });
+  };
+  const checkLocOpen = (req, locId) => {
+    if (isBoss(req) || locId == null) return;
+    const ids = inv.descendantIds(db, Number(locId));
+    const ph = ids.map(() => '?').join(',');
+    const own = req.user.managedFes;
+    const other = db.prepare(`SELECT DISTINCT fe_id FROM (
+        SELECT fe_id FROM stock WHERE location_id IN (${ph}) AND quantity > 0
+        UNION SELECT fe_id FROM serial_items WHERE location_id IN (${ph}) AND status = 'op_voorraad')`).all(...ids, ...ids)
+      .map((r) => r.fe_id).filter((f) => !own.includes(f));
+    if (other.length) {
+      const names = other.map((f) => (f ? inv.feName(db, f) : 'zonder force element'));
+      throw new inv.HttpError(403, `Hier ligt materiaal van ${names.join(', ')}. Dat mag alleen de magazijnbeheerder wijzigen.`);
+    }
+  };
+
+  r.post('/locations', locEditor, (req, res) => {
     const name = str(req.body.name, 120);
     if (!name) throw inv.bad('Naam is verplicht');
     const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
     const parent = idOrNull(req.body.parent_id);
     checkParent(parent);
+    checkLocOpen(req, parent);
     if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ?').get(name, parent)) {
       throw inv.bad('Er bestaat hier al een locatie met die naam');
     }
@@ -429,7 +644,7 @@ function createApp(db) {
   });
 
   // Meerdere sublocaties tegelijk, bijv. "Plank 1" t/m "Plank 6".
-  r.post('/locations/bulk', beheerder, (req, res) => {
+  r.post('/locations/bulk', locEditor, (req, res) => {
     const prefix = str(req.body.prefix, 100);
     const from = inv.int(req.body.from, 'Van', { min: 0 });
     const to = inv.int(req.body.to, 'Tot', { min: 0 });
@@ -438,6 +653,7 @@ function createApp(db) {
     const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
     const parent = idOrNull(req.body.parent_id);
     checkParent(parent);
+    checkLocOpen(req, parent);
     const ids = db.tx(() => {
       const out = [];
       for (let i = from; i <= to; i++) {
@@ -452,13 +668,15 @@ function createApp(db) {
     res.json({ ids });
   });
 
-  r.put('/locations/:id', beheerder, (req, res) => {
+  r.put('/locations/:id', locEditor, (req, res) => {
     const l = inv.getLocation(db, req.params.id);
+    checkLocOpen(req, l.id);
     const name = req.body.name != null ? str(req.body.name, 120) : l.name;
     if (!name) throw inv.bad('Naam is verplicht');
     const type = req.body.type != null ? (LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig') : l.type;
     const parent = req.body.parent_id !== undefined ? idOrNull(req.body.parent_id) : l.parent_id;
     checkParent(parent, l.id);
+    if (parent !== l.parent_id) checkLocOpen(req, parent);
     if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ? AND id != ?').get(name, parent, l.id)) {
       throw inv.bad('Er bestaat hier al een locatie met die naam');
     }
@@ -467,8 +685,9 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
-  r.delete('/locations/:id', beheerder, (req, res) => {
+  r.delete('/locations/:id', locEditor, (req, res) => {
     const l = locationDetail(req.params.id, false);
+    checkLocOpen(req, l.id);
     if (l.children.length) throw inv.bad('Deze locatie heeft nog sublocaties');
     if (l.bulk.length || l.serials.length) throw inv.bad('Op deze locatie ligt nog voorraad');
     db.tx(() => {
@@ -483,6 +702,7 @@ function createApp(db) {
     const hit = inv.resolveCode(db, req.params.code);
     if (hit.type === 'article') return res.json({ type: 'article', article: articleDetail(hit.id) });
     if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, true) });
+    if (hit.type === 'recipient') return res.json({ type: 'recipient', recipient: recipientDetail(hit.id) });
     if (hit.type === 'serial') {
       const s = inv.getSerial(db, hit.id);
       return res.json({ type: 'serial', serialId: s.id, article: articleDetail(s.article_id) });
@@ -513,14 +733,24 @@ function createApp(db) {
     note: str(req.body.note, 500),
     userId: req.user.id,
     allowed: req.allowedFes,
+    mayReceive: req.mayReceive,
   });
   r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
   r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
   r.post('/actions/issue', gebruiker, (req, res) => res.json(inv.issue(db, body(req))));
-  r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
+  r.post('/actions/return', gebruiker, (req, res) => res.json(inv.giveBack(db, body(req))));
+  r.post('/actions/reject', gebruiker, (req, res) => res.json(inv.reject(db, body(req))));
+  // Direct tellen (voorraad meteen aanpassen): magazijnbeheerder, of de beheerder van dat force element. Anderen gebruiken Tellingen.
+  r.post('/actions/count', gebruiker, (req, res) => {
+    const fe = inv.feIdOf(db, req.body.feId);
+    if (!isBoss(req) && !(req.user.managedFes || []).includes(fe)) {
+      throw new inv.HttpError(403, 'Direct tellen mag alleen de magazijnbeheerder of de beheerder van dit force element. Gebruik Tellingen: daar keurt de beheerder de verschillen goed.');
+    }
+    res.json(inv.count(db, body(req)));
+  });
 
   // ------------------------------------------------------------ historie
-  function movementsQuery({ article, location, type, user, fe, limit = 100, offset = 0 }) {
+  function movementsQuery({ article, location, type, user, fe, issued, limit = 100, offset = 0 }) {
     const where = [];
     const params = [];
     if (article) { where.push('m.article_id = ?'); params.push(Number(article)); }
@@ -532,6 +762,7 @@ function createApp(db) {
     }
     if (type) { where.push('m.type = ?'); params.push(String(type)); }
     if (user) { where.push('m.user_id = ?'); params.push(Number(user)); }
+    if (issued) { where.push('m.issued_to = ? COLLATE NOCASE'); params.push(String(issued)); }
     if (fe !== undefined && fe !== '') { where.push('(m.fe_id = ? OR m.to_fe_id = ?)'); params.push(Number(fe), Number(fe)); }
     return db.prepare(`SELECT m.*, a.article_number, a.name AS article_name, s.serial_number, u.username,
         COALESCE(f1.name, '') AS fe, f2.name AS to_fe
@@ -569,6 +800,35 @@ function createApp(db) {
   r.get('/export', lezer, wrap(async (req, res) => {
     const buf = await excel.exportWorkbook(db, { includeHistory: req.query.history !== '0' });
     sendXlsx(res, buf, `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }));
+
+  // ------------------------------------------------------------ tellingen (telrondes)
+  r.get('/stocktakes', lezer, (_req, res) => res.json({ rows: stocktake.list(db) }));
+  r.post('/stocktakes', gebruiker, (req, res) => {
+    let feId = req.body.feId;
+    // Wie maar in bepaalde force elements mag werken, telt alleen een eigen force element
+    if ((feId === undefined || feId === null || feId === '') && req.allowedFes) {
+      if (req.allowedFes.size !== 1) throw inv.bad('Kies welk force element je telt');
+      [feId] = req.allowedFes;
+    }
+    res.json(stocktake.create(db, { name: str(req.body.name, 100), locationId: idOrNull(req.body.locationId), feId, userId: req.user.id, allowed: req.allowedFes }));
+  });
+  r.get('/stocktakes/:id', lezer, (req, res) => res.json(stocktake.report(db, req.params.id)));
+  r.post('/stocktakes/:id/count', gebruiker, (req, res) => res.json(stocktake.count(db, {
+    id: req.params.id, locationId: idOrNull(req.body.locationId), articleId: idOrNull(req.body.articleId), serialItemId: idOrNull(req.body.serialItemId),
+    feId: req.body.feId, add: req.body.add, set: req.body.set, remove: !!req.body.remove, done: req.body.done, userId: req.user.id, allowed: req.allowedFes })));
+  r.post('/stocktakes/:id/close', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'afgesloten')));
+  r.post('/stocktakes/:id/reopen', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'open')));
+  r.post('/stocktakes/:id/apply', beheerder, (req, res) => res.json(stocktake.apply(db, req.params.id, { userId: req.user.id })));
+  r.delete('/stocktakes/:id', gebruiker, (req, res) => {
+    const st = stocktake.get(db, req.params.id);
+    if (!isBoss(req) && st.created_by !== req.user.id) throw new inv.HttpError(403, 'Alleen wie de telling startte of de magazijnbeheerder mag hem verwijderen');
+    res.json(stocktake.remove(db, st.id));
+  });
+  r.get('/stocktakes/:id/export', lezer, wrap(async (req, res) => {
+    const st = stocktake.get(db, req.params.id);
+    const safe = st.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'telling';
+    sendXlsx(res, await stocktake.workbook(db, st.id), `${safe}-${new Date().toISOString().slice(0, 10)}.xlsx`);
   }));
 
   // Volledige back-up van de database downloaden (admin)
@@ -639,6 +899,12 @@ function createApp(db) {
       }
       const fen = feNames();
       items = rows.map((s) => ({ code: s.code, title: `SN ${s.serial_number}`, subtitle: s.name, extra: [s.article_number, fen.get(s.fe_id)].filter(Boolean).join(' · ') }));
+    } else if (type === 'recipients') {
+      const rows = req.query.all === '1'
+        ? db.prepare('SELECT * FROM recipients WHERE active = 1').all()
+        : (idList.length ? db.prepare(`SELECT * FROM recipients WHERE id IN (${ph()})`).all(...idList) : []);
+      rows.sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+      items = rows.map((p) => ({ code: p.code, title: p.name, subtitle: p.kind === 'persoon' ? '' : p.kind, extra: 'ontvanger' }));
     } else {
       throw inv.bad('Onbekend labeltype');
     }

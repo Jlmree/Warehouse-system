@@ -2,14 +2,21 @@
 
 Zelf-gehoste webapp voor magazijnbeheer. Hij houdt bij **hoeveel** er van elk artikel is en **waar** het ligt. Elk artikel, elke locatie en elk stuk met serienummer krijgt een eigen QR-code. Je scant met de camera van je telefoon of met een losse USB- of Bluetooth-scanner.
 
+Huidige versie: **0.1.0**. Zie [CHANGELOG.md](CHANGELOG.md) voor wat er in elke versie zit.
+
 ## Wat zit erin
 
 - **Artikelen**: artikelnummer, benaming, eenheid en minimumvoorraad. Een artikel is óf bulkvoorraad (aantallen per locatie) óf wordt **per serienummer** gevolgd.
 - **Force elements**: een set materiaal die bij elkaar hoort. Hetzelfde artikel kan in meerdere force elements liggen (bijvoorbeeld drie identieke groepen in één loods); de voorraad en elk serienummer horen bij één force element. Je ziet per artikel en per plank welk force element het is, kunt materiaal *overdragen* aan een ander force element, en kunt groepen naast elkaar **vergelijken** om te zien wat er ergens mist.
 - **Locaties als boomstructuur**: bijvoorbeeld `Stelling A › Plank 3 › Palletbox 2` of `Kast 1 › Plank 2`. In één keer maak je *Plank 1 t/m 6* aan.
 - **Scannen**: scan een artikel en kies daarna **Ontvangen**, **Verplaatsen**, **Uitgeven** of **Tellen**. De app vraagt dan om de locatie te scannen. Scan je eerst een locatie, dan zie je wat daar ligt.
+- **Ontvangers**: personen, ploegen of eenheden waaraan je uitgeeft, elk met een eigen QR-code (`P00001`). Bij *Uitgeven* scan je die of kies je uit een lijst. Scan je eerst een ontvanger, dan worden de volgende artikelen aan die ontvanger uitgegeven. Per ontvanger zie je wat die in bezit heeft. Elk force element is vanzelf ook een ontvanger: uitgeven aan een ander force element zet het materiaal bij dat force element op de plek *Onderweg*, zodat het in de vergelijking blijft meetellen. De beheerder van dat force element ziet het op het overzicht onder *Te ontvangen* en legt het met *Ontvangen* op een eigen plek, of stuurt het met *Afwijzen* terug naar de plek waar het vandaan kwam. Bij allebei kan een korte opmerking, die in de historie komt.
 - **Historie**: elke mutatie wordt bewaard, met wie, wanneer, van waar naar waar en hoeveel.
 - **Minimumvoorraad**: op het overzicht zie je welke artikelen onder het minimum zitten.
+- **Tellingen** (telronde): kies wat je telt (het hele magazijn, een stelling of kast, eventueel één force element), scan per plek de plek en daarna elk product (elke scan telt 1 op, aantallen zijn ook aan te passen) en de serienummer-labels. Je ziet meteen wat klopt, wat meer of minder is en welke plekken nog niet geteld zijn. Download het resultaat als Excel (tabbladen Telling, Serienummers, Plekken en Info). De voorraad verandert pas als de magazijnbeheerder op *Verschillen verwerken* drukt.
+- **Norm per force element**: per artikel stel je in wat elke set hoort te hebben. Het overzicht toont wat onder de norm is (eigen force element bovenaan) en de vergelijking zet elk force element tegen de norm.
+- **Retour**: wat zonder serienummer aan iemand is uitgegeven, neem je terug met *Retour* (ontvanger scannen of kiezen); het gaat dan van diens lijst af. Een uitgegeven serienummer komt retour door het te ontvangen.
+- **Direct tellen** (voorraad meteen aanpassen) mag de magazijnbeheerder en de beheerder van dat force element. Anderen tellen via *Tellingen*; daar tik je per plek op *Plek klaar* en pas dan telt wat niet gescand is als 0.
 - **Excel-import** met een voorbeeld vooraf, en **Excel-export** van voorraad, een overzicht per force element, serienummers, locaties en historie.
 - **QR-labels als PDF**: kleine stickers op A4-vellen (65, 40, 24 of 84 per vel) of één label per pagina voor een labelprinter. Al gebruikte stickers op een vel kun je overslaan.
 - **Gebruikers met rollen**: admin, beheerder, gebruiker (scannen/muteren) en lezer (alleen kijken).
@@ -80,6 +87,11 @@ Werkt https niet? Dan kun je op de scanpagina nog steeds de knop **Foto** gebrui
 | admin | + gebruikers beheren, artikelen verwijderen, database-back-up |
 
 Per gebruiker kun je bovendien aanvinken **in welke force elements** iemand mag ontvangen, verplaatsen, uitgeven en tellen. Niets aangevinkt betekent: alle force elements. Bekijken mag altijd alles; de server weigert mutaties buiten de eigen force elements.
+
+Elk force element kan één **beheerder** hebben (in te stellen bij *Force elements* → ✏️; geen alleen-lezen gebruiker). De beheerder:
+
+- ontvangt materiaal dat een ander force element naar dit force element stuurt (plek *Onderweg*). Heeft een force element geen beheerder, dan mag iedereen met rechten op dat force element het ontvangen;
+- mag locaties aanmaken, hernoemen, verplaatsen en verwijderen, behalve waar materiaal van een ander force element ligt. Dat blijft voor de magazijnbeheerder.
 
 ## Back-ups
 

@@ -1,6 +1,6 @@
 {
   "name": "warehouse-system",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Zelf-gehoste magazijnbeheer webapp met QR-codes",
   "main": "src/server.js",
   "private": true,

@@ -277,8 +277,20 @@ test('force elements: identieke groepen, rechten en vergelijken', async (t) => {
   await call('POST', '/api/login', { username: 'piet', password: 'wachtwoord1' });
   assert.deepStrictEqual((await call('GET', '/api/me')).data.fes, [f2]);
   assert.strictEqual((await call('GET', `/api/articles/${band.id}`)).status, 200, 'bekijken mag altijd');
+  // Direct tellen mag een gewone gebruiker niet (die gebruikt Tellingen)
+  const nc = await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f2, countedQuantity: 1 });
+  assert.strictEqual(nc.status, 403);
+  assert.match(nc.data.error, /Tellingen/);
+  // ... de beheerder van FE 2 wel
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'jelmer', password: 'geheim123' });
+  const pietId = (await call('GET', '/api/users')).data.find((u) => u.username === 'piet').id;
+  await call('PUT', `/api/users/${pietId}`, { manages: [f2] });
+  assert.deepStrictEqual((await call('GET', '/api/users')).data.find((u) => u.username === 'piet').manages, [f2]);
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'piet', password: 'wachtwoord1' });
   assert.strictEqual((await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f2, countedQuantity: 1 })).status, 200);
-  const no = await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f1, countedQuantity: 1 });
+  const no = await call('POST', '/api/actions/receive', { articleId: band.id, locationId: p1, feId: f1, quantity: 1 });
   assert.strictEqual(no.status, 403);
   assert.ok(no.data.error.includes('FE 1'));
   assert.strictEqual((await call('POST', '/api/actions/move', { articleId: band.id, fromLocationId: p1, feId: f2, toLocationId: p1, toFeId: f1, quantity: 1 })).status, 403, 'niet naar een ander force element');
@@ -330,4 +342,299 @@ test('oude database: force element van het artikel gaat naar de voorraad', async
   assert.strictEqual(db.prepare('SELECT fe_id FROM movements').get().fe_id, fes[0].id);
   db.close();
   require('../src/db').open(file).close(); // tweede keer openen: niets meer te migreren
+});
+
+test('ontvangers: kiezen of scannen bij uitgeven', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const loc = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: loc, quantity: 10 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: loc, serials: ['R1', 'R2'] });
+
+  // Eerder ingetypte naam verschijnt als voorstel
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, quantity: 1, issuedTo: 'Ploeg 1' });
+  let list = (await call('GET', '/api/recipients')).data;
+  assert.deepStrictEqual(list.unknown.map((u) => u.name), ['Ploeg 1']);
+
+  const p1 = (await call('POST', '/api/recipients', { name: 'Ploeg 1', kind: 'ploeg' })).data.id;
+  assert.strictEqual((await call('POST', '/api/recipients', { name: 'ploeg 1' })).status, 400, 'dubbele naam');
+  list = (await call('GET', '/api/recipients')).data;
+  assert.strictEqual(list.unknown.length, 0);
+  const rec = list.rows[0];
+  assert.match(rec.code, /^P\d{5}$/);
+  assert.strictEqual(rec.issues, 1);
+
+  // QR-code scannen geeft de ontvanger
+  const sc = (await call('GET', `/api/scan/${rec.code}`)).data;
+  assert.strictEqual(sc.type, 'recipient');
+  assert.strictEqual(sc.recipient.name, 'Ploeg 1');
+
+  // Uitgeven aan de ontvanger, ook een serienummer
+  const r1 = (await call('GET', '/api/scan/R1')).data.serialId;
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, quantity: 3, issuedTo: 'Ploeg 1' });
+  await call('POST', '/api/actions/issue', { serialItemId: r1, issuedTo: 'Ploeg 1' });
+  const d = (await call('GET', `/api/recipients/${p1}`)).data;
+  assert.deepStrictEqual(d.serials.map((s) => s.serial_number), ['R1']);
+  assert.deepStrictEqual(d.totals.map((x) => [x.name, x.quantity]), [['Zaklamp', 4]]);
+  assert.strictEqual((await call('GET', '/api/movements?issued=Ploeg%201')).data.length, 3);
+
+  // Hernoemen: uitgegeven spullen en historie gaan mee
+  await call('PUT', `/api/recipients/${p1}`, { name: 'Ploeg Noord' });
+  assert.strictEqual((await call('GET', `/api/recipients/${p1}`)).data.serials.length, 1);
+  assert.strictEqual((await call('GET', '/api/movements?issued=Ploeg%20Noord')).data.length, 3);
+
+  // Niet verwijderen zolang er een serienummer in bezit is
+  assert.strictEqual((await call('DELETE', `/api/recipients/${p1}`)).status, 400);
+  await call('PUT', `/api/recipients/${p1}`, { active: false });
+  assert.strictEqual((await call('GET', `/api/recipients/${p1}`)).data.active, 0);
+
+  // Labels
+  const pdf = await call('GET', `/api/labels?type=recipients&ids=${p1}`, undefined, { raw: true });
+  assert.strictEqual(pdf.status, 200);
+});
+
+test('uitgeven aan een ander force element: blijft zichtbaar bij dat force element', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const loc = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: loc, feId: a, quantity: 10 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: loc, feId: a, serials: ['R1'] });
+
+  // Force elements staan vanzelf in de lijst met ontvangers, met QR-code
+  const recs = (await call('GET', '/api/recipients')).data.rows;
+  const bravo = recs.find((r) => r.name === 'FE Bravo');
+  assert.strictEqual(bravo.kind, 'force element');
+  assert.strictEqual((await call('GET', `/api/scan/${bravo.code}`)).data.recipient.name, 'FE Bravo');
+
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, feId: a, toFeId: b, quantity: 4 })).status, 200);
+  const r1 = (await call('GET', '/api/scan/R1')).data.serialId;
+  assert.strictEqual((await call('POST', '/api/actions/issue', { serialItemId: r1, toFeId: b })).status, 200);
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, feId: a, toFeId: a, quantity: 1 })).status, 400, 'zelfde force element');
+
+  const art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 6], ['Onderweg', 'FE Bravo', 4]]);
+  const sn = (await call('GET', `/api/articles/${radio}`)).data.serials[0];
+  assert.deepStrictEqual([sn.status, sn.location, sn.fe], ['op_voorraad', 'Onderweg', 'FE Bravo']);
+
+  const cmp = (await call('GET', `/api/force-elements/compare?ids=${a},${b}`)).data;
+  assert.deepStrictEqual(cmp.rows.find((r) => r.id === lamp).q, { [a]: 6, [b]: 4 });
+
+  const d = (await call('GET', `/api/recipients/${bravo.id}`)).data;
+  assert.deepStrictEqual(d.totals.map((x) => [x.name, x.quantity]), [['Zaklamp', 4]]);
+  assert.deepStrictEqual(d.serials.map((x) => x.serial_number), ['R1']);
+  const mv = (await call('GET', '/api/movements?type=uitgifte')).data;
+  assert.ok(mv.every((m) => m.fe === 'FE Alpha' && m.to_fe === 'FE Bravo' && m.issued_to === 'FE Bravo'));
+
+  // Hernoemen van het force element neemt de ontvanger mee
+  await call('PUT', `/api/force-elements/${b}`, { name: 'FE Bravo-2' });
+  const names = (await call('GET', '/api/recipients')).data.rows.map((r) => r.name);
+  assert.ok(names.includes('FE Bravo-2') && !names.includes('FE Bravo'));
+});
+
+test('beheerder van een force element: ontvangen en eigen plekken beheren', async (t) => {
+  const { server, call, setCookie } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const kast1 = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const kees = (await call('POST', '/api/users', { username: 'kees', password: 'geheim123', role: 'gebruiker', feIds: [] })).data.id;
+  await call('POST', '/api/users', { username: 'piet', password: 'geheim123', role: 'gebruiker', feIds: [] });
+  const lezer = (await call('POST', '/api/users', { username: 'lies', password: 'geheim123', role: 'lezer' })).data.id;
+  assert.strictEqual((await call('PUT', `/api/force-elements/${b}`, { manager_id: lezer })).status, 400, 'lezer kan geen beheerder zijn');
+  assert.strictEqual((await call('PUT', `/api/force-elements/${b}`, { manager_id: kees })).status, 200);
+  assert.strictEqual((await call('GET', '/api/force-elements')).data.rows.find((f) => f.id === b).manager, 'kees');
+
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast1, feId: a, quantity: 10 });
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast1, feId: a, toFeId: b, quantity: 4 });
+  const onderweg = (await call('GET', '/api/locations')).data.rows.find((l) => l.path === 'Onderweg').id;
+  assert.strictEqual((await call('GET', '/api/force-elements')).data.rows.find((f) => f.id === b).incoming, 4);
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: lamp, fromLocationId: kast1, feId: a, toLocationId: onderweg, quantity: 1 })).status, 400, 'niet zelf naar Onderweg');
+
+  const login = async (u) => { setCookie(''); assert.strictEqual((await call('POST', '/api/login', { username: u, password: 'geheim123' })).status, 200); };
+
+  // Kees (beheerder FE Bravo) maakt een eigen plek en ontvangt daar
+  await login('kees');
+  const me = (await call('GET', '/api/me')).data;
+  assert.deepStrictEqual(me.managedFes, [b]);
+  const kast2 = (await call('POST', '/api/locations', { name: 'Kast 2', type: 'kast' })).data.id;
+  const planks = (await call('POST', '/api/locations/bulk', { parent_id: kast2, prefix: 'Plank', from: 1, to: 2, type: 'plank' })).data.ids;
+  assert.strictEqual((await call('POST', '/api/locations/bulk', { parent_id: kast1, prefix: 'Plank', from: 1, to: 2, type: 'plank' })).status, 403, 'kast met materiaal van Alpha');
+  assert.strictEqual((await call('PUT', `/api/locations/${kast1}`, { name: 'Kast X' })).status, 403);
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: lamp, fromLocationId: onderweg, feId: b, toLocationId: planks[0], quantity: 4 })).status, 200);
+  assert.strictEqual((await call('PUT', `/api/locations/${planks[0]}`, { name: 'Plank 1 (Bravo)' })).status, 200, 'eigen materiaal: mag');
+  const mv = (await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0];
+  assert.match(mv.note, /Ontvangen/);
+
+  // Piet mag niet ontvangen voor Bravo en geen plekken maken
+  await login('jelmer');
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast1, feId: a, toFeId: b, quantity: 1 });
+  await login('piet');
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: lamp, fromLocationId: onderweg, feId: b, toLocationId: planks[1], quantity: 1 })).status, 403);
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: onderweg, feId: b, quantity: 1, issuedTo: 'x' })).status, 403);
+  assert.strictEqual((await call('POST', '/api/locations', { name: 'Kast 9', type: 'kast' })).status, 403);
+
+  const art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 5], ['Kast 2 › Plank 1 (Bravo)', 'FE Bravo', 4], ['Onderweg', 'FE Bravo', 1]]);
+  // Afwijzen: alleen de beheerder; het gaat terug naar Alpha op Kast 1, met opmerking
+  assert.strictEqual((await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1 })).status, 403, 'piet mag niet afwijzen');
+  await login('kees');
+  const rj = await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1, note: 'Niet besteld' });
+  assert.strictEqual(rj.status, 200);
+  assert.deepStrictEqual(rj.data, { toLocationId: kast1, toFeId: a });
+  const art2 = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art2.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 6], ['Kast 2 › Plank 1 (Bravo)', 'FE Bravo', 4]]);
+  assert.strictEqual((await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0].note, 'Afgewezen — Niet besteld');
+  assert.strictEqual((await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1 })).status, 400, 'niets meer onderweg');
+  // Serienummer afwijzen
+  await login('jelmer');
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: kast1, feId: a, serials: ['R1'] });
+  const sid = (await call('GET', `/api/articles/${radio}`)).data.serials[0].id;
+  await call('POST', '/api/actions/issue', { serialItemId: sid, toFeId: b });
+  await login('kees');
+  assert.strictEqual((await call('POST', '/api/actions/reject', { serialItemId: sid })).status, 200);
+  const sr = (await call('GET', `/api/articles/${radio}`)).data.serials[0];
+  assert.deepStrictEqual([sr.location_id, sr.fe_id], [kast1, a]);
+});
+
+test('telling: plekken en producten scannen, verschillen, Excel en verwerken', async (t) => {
+  const { server, call, setCookie } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const st = (await call('POST', '/api/locations', { name: 'Stelling A', type: 'stelling' })).data.id;
+  const [p1, p2] = (await call('POST', '/api/locations/bulk', { parent_id: st, prefix: 'Plank', from: 1, to: 2, type: 'plank' })).data.ids;
+  const kast = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const helm = (await call('POST', '/api/articles', { article_number: '10000000002', name: 'Helm' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: p1, feId: a, quantity: 3 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: p1, feId: b, quantity: 2 });
+  await call('POST', '/api/actions/receive', { articleId: helm, locationId: p2, feId: a, quantity: 5 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: a, quantity: 9 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: p1, feId: a, serials: ['R1', 'R2'] });
+  const sers = (await call('GET', `/api/articles/${radio}`)).data.serials;
+
+  const id = (await call('POST', '/api/stocktakes', { name: 'Stelling A november', locationId: st })).data.id;
+  const cnt = (body) => call('POST', `/api/stocktakes/${id}/count`, body);
+  // Plank 1: lamp ligt in twee FE's -> eerst kiezen
+  const amb = (await cnt({ locationId: p1, articleId: lamp })).data;
+  assert.deepStrictEqual(amb.needFe.map((f) => f.name).sort(), ['FE Alpha', 'FE Bravo']);
+  for (let i = 0; i < 3; i++) await cnt({ locationId: p1, articleId: lamp, feId: a });
+  assert.strictEqual((await cnt({ locationId: p1, articleId: lamp, feId: b, set: 1 })).data.quantity, 1);
+  assert.strictEqual((await cnt({ locationId: p1, articleId: radio })).status, 400, 'serie-artikel: serienummer scannen');
+  await cnt({ locationId: p1, serialItemId: sers[0].id });
+  assert.ok((await cnt({ locationId: p1, serialItemId: sers[0].id })).data.already);
+  assert.strictEqual((await cnt({ locationId: kast })).status, 400, 'kast hoort niet bij deze telling');
+
+  // Nog niet klaar: niets telt als 0
+  let rep = (await call('GET', `/api/stocktakes/${id}`)).data;
+  assert.strictEqual(rep.rows.find((r) => r.location_id === p1 && r.fe_id === b).status, 'bezig');
+  assert.strictEqual(rep.serials.find((s) => s.serial_item_id === sers[1].id).status, 'bezig');
+  await cnt({ locationId: p1, done: true });
+  rep = (await call('GET', `/api/stocktakes/${id}`)).data;
+  const line = (loc, art, fe) => rep.rows.find((r) => r.location_id === loc && r.article_id === art && r.fe_id === fe);
+  assert.strictEqual(line(p1, lamp, a).status, 'klopt');
+  assert.deepStrictEqual([line(p1, lamp, b).counted, line(p1, lamp, b).diff, line(p1, lamp, b).status], [1, -1, 'minder']);
+  assert.strictEqual(line(p2, helm, a).status, 'niet geteld');
+  assert.deepStrictEqual(rep.serials.map((s) => s.status).sort(), ['gevonden', 'niet gevonden']);
+  assert.ok(!rep.rows.some((r) => r.location_id === kast), 'kast valt buiten de telling');
+  assert.deepStrictEqual([rep.summary.visited, rep.summary.locations], [1, 3]);
+
+  // Plank 2: helm 6 (één meer)
+  await cnt({ locationId: p2, articleId: helm, add: 6 });
+  await cnt({ locationId: p2, done: true });
+  const x = await call('GET', `/api/stocktakes/${id}/export`, undefined, { raw: true });
+  assert.strictEqual(x.status, 200);
+  assert.match(x.headers.get('content-disposition'), /Stelling-A-november/);
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(Buffer.from(await x.arrayBuffer()));
+  const sheet = wb.getWorksheet('Telling');
+  const vals = []; sheet.eachRow((r, i) => { if (i > 1) vals.push(r.values.slice(1, 10)); });
+  assert.ok(vals.some((v) => v[2] === 'Helm' && v[4] === 5 && v[5] === 6 && v[6] === 1 && v[8] === 'meer'), JSON.stringify(vals));
+  assert.strictEqual(wb.getWorksheet('Serienummers').rowCount, 3);
+
+  // Gebruiker mag niet verwerken; beheerder wel
+  await call('POST', '/api/users', { username: 'kees', password: 'geheim123', role: 'gebruiker' });
+  setCookie(''); await call('POST', '/api/login', { username: 'kees', password: 'geheim123' });
+  assert.strictEqual((await call('POST', `/api/stocktakes/${id}/apply`)).status, 403);
+  setCookie(''); await call('POST', '/api/login', { username: 'jelmer', password: 'geheim123' });
+  await call('POST', `/api/stocktakes/${id}/close`);
+  assert.strictEqual((await cnt({ locationId: p2, articleId: helm })).status, 400, 'afgesloten');
+  const ap = (await call('POST', `/api/stocktakes/${id}/apply`)).data;
+  assert.deepStrictEqual(ap, { corrected: 2, moved: 0, missingSerials: 1 });
+  const stock = (await call('GET', `/api/articles/${lamp}`)).data.stock.map((s) => [s.location, s.fe, s.quantity]).sort();
+  assert.deepStrictEqual(stock, [['Kast 1', 'FE Alpha', 9], ['Stelling A › Plank 1', 'FE Alpha', 3], ['Stelling A › Plank 1', 'FE Bravo', 1]]);
+  assert.strictEqual((await call('GET', `/api/articles/${helm}`)).data.stock[0].quantity, 6);
+  assert.strictEqual((await call('GET', '/api/stocktakes')).data.rows[0].status, 'verwerkt');
+  assert.strictEqual((await call('DELETE', `/api/stocktakes/${id}`)).status, 400);
+});
+
+test('verbeteringen: Onderweg, retour, norm per force element, afgewezen-melding, eigen telling', async (t) => {
+  const { server, call, setCookie } = await startServer();
+  t.after(() => server.close());
+  const login = async (u, pw = 'geheim123') => { setCookie(''); assert.strictEqual((await call('POST', '/api/login', { username: u, password: pw })).status, 200); };
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const kast = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp', norms: { [a]: 5, [b]: 5 } })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: a, quantity: 5 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: b, quantity: 4 });
+
+  // Norm per force element
+  let art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.perFe.map((f) => [f.fe, f.quantity, f.norm]), [['FE Alpha', 5, 5], ['FE Bravo', 4, 5]]);
+  let dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual(dash.belowNorm.map((x) => [x.fe, x.have, x.norm]), [['FE Bravo', 4, 5]]);
+  assert.strictEqual((await call('GET', '/api/articles?low=1')).data.rows.length, 1);
+  const cmp = (await call('GET', '/api/force-elements/compare')).data;
+  assert.strictEqual(cmp.differences, 1);
+  await call('PUT', `/api/articles/${lamp}`, { norms: { [b]: 4 } });
+  assert.strictEqual((await call('GET', '/api/dashboard')).data.belowNorm.length, 0);
+
+  // Onderweg: niet ontvangen of tellen
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast, feId: a, toFeId: b, quantity: 1 });
+  const out = (await call('GET', '/api/locations')).data.rows.find((l) => l.path === 'Onderweg');
+  assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: lamp, locationId: out.id, feId: a, quantity: 1 })).status, 400);
+  assert.strictEqual((await call('POST', '/api/actions/count', { articleId: lamp, locationId: out.id, feId: b, countedQuantity: 0 })).status, 400);
+  assert.strictEqual((await call('POST', '/api/stocktakes', { locationId: out.id })).status, 400);
+  assert.deepStrictEqual((await call('GET', '/api/locations')).data.rows.find((l) => l.id === kast).fes.sort(), [a, b].sort());
+  dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual([dash.counts.locations, dash.counts.onderweg], [1, 1]);
+
+  // Afgewezen: de afzender (beheerder Alpha) ziet het op het overzicht
+  const ann = (await call('POST', '/api/users', { username: 'anna', password: 'geheim123', role: 'gebruiker', feIds: [a], manages: [a] })).data.id;
+  assert.ok(ann);
+  await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1, note: 'Niet nodig' });
+  await login('anna');
+  dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual(dash.rejected.map((r) => [r.by_fe, r.to_fe, r.note]), [['FE Bravo', 'FE Alpha', 'Afgewezen — Niet nodig']]);
+  // Eigen telling: alleen FE Alpha
+  const tid = (await call('POST', '/api/stocktakes', { name: 'x' })).data.id;
+  assert.strictEqual((await call('GET', `/api/stocktakes/${tid}`)).data.stocktake.fe_id, a);
+
+  // Retour van een ontvanger
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast, feId: a, quantity: 3, issuedTo: 'Ploeg 1' });
+  art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.outstanding.map((o) => [o.name, o.quantity, o.fe]), [['Ploeg 1', 3, 'FE Alpha']]);
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'ploeg 1', locationId: kast, feId: a, quantity: 4 })).status, 400, 'niet meer dan in bezit');
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'Ploeg 1', locationId: kast, feId: a, quantity: 2 })).data.quantity, 1);
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'Ploeg 1', locationId: out.id, feId: a, quantity: 1 })).status, 400, 'niet op Onderweg');
+  const rc = (await call('GET', '/api/recipients')).data.rows.find((r) => r.name === 'Ploeg 1');
+  const det = rc ? (await call('GET', `/api/recipients/${rc.id}`)).data : null;
+  if (det) assert.deepStrictEqual(det.totals.map((x) => x.quantity), [1]);
+  const m = (await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0];
+  assert.deepStrictEqual([m.type, m.quantity, m.note], ['retour', 2, 'Retour van Ploeg 1']);
 });
