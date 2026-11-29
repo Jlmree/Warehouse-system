@@ -187,6 +187,74 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
+  // ------------------------------------------------------------ ontvangers (aan wie wordt uitgegeven)
+  const KINDS = ['persoon', 'ploeg', 'eenheid', 'overig'];
+  const recipientOf = (id) => {
+    const p = db.prepare('SELECT * FROM recipients WHERE id = ?').get(Number(id));
+    if (!p) throw inv.notFound('Ontvanger niet gevonden');
+    return p;
+  };
+  const recipientDetail = (id) => {
+    const p = recipientOf(id);
+    const fen = feNames();
+    p.serials = db.prepare(`SELECT s.id, s.serial_number, s.fe_id, a.id AS article_id, a.article_number, a.name FROM serial_items s
+      JOIN articles a ON a.id = s.article_id WHERE s.status = 'uitgegeven' AND s.issued_to = ? COLLATE NOCASE ORDER BY a.article_number, s.serial_number`).all(p.name)
+      .map((x) => ({ ...x, fe: fen.get(x.fe_id) || '' }));
+    p.totals = db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit, SUM(m.quantity) AS quantity, MAX(m.created_at) AS last FROM movements m
+      JOIN articles a ON a.id = m.article_id WHERE m.type = 'uitgifte' AND m.issued_to = ? COLLATE NOCASE AND m.serial_item_id IS NULL
+      GROUP BY a.id ORDER BY last DESC`).all(p.name);
+    return p;
+  };
+  r.get('/recipients', lezer, (_req, res) => {
+    const rows = db.prepare(`SELECT p.*,
+      (SELECT COUNT(*) FROM serial_items s WHERE s.status = 'uitgegeven' AND s.issued_to = p.name COLLATE NOCASE) AS serials_out,
+      (SELECT COUNT(*) FROM movements m WHERE m.type = 'uitgifte' AND m.issued_to = p.name COLLATE NOCASE) AS issues
+      FROM recipients p`).all().sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+    // Namen uit eerdere uitgiftes die nog geen ontvanger zijn
+    const unknown = db.prepare(`SELECT issued_to AS name, COUNT(*) AS issues FROM movements
+      WHERE type = 'uitgifte' AND issued_to != '' AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.name = movements.issued_to)
+      GROUP BY issued_to COLLATE NOCASE ORDER BY issues DESC LIMIT 50`).all();
+    res.json({ rows, unknown, kinds: KINDS });
+  });
+  r.get('/recipients/:id', lezer, (req, res) => res.json(recipientDetail(req.params.id)));
+  const recipientBody = (req, old = {}) => {
+    const name = req.body.name != null ? str(req.body.name, 120) : old.name;
+    if (!name) throw inv.bad('Naam is verplicht');
+    const kind = KINDS.includes(req.body.kind) ? req.body.kind : (old.kind || 'persoon');
+    return { name, kind, notes: req.body.notes != null ? str(req.body.notes, 500) : (old.notes || ''), active: req.body.active != null ? (req.body.active ? 1 : 0) : (old.active ?? 1) };
+  };
+  r.post('/recipients', beheerder, (req, res) => {
+    const b = recipientBody(req);
+    if (db.prepare('SELECT 1 FROM recipients WHERE name = ?').get(b.name)) throw inv.bad('Deze ontvanger bestaat al');
+    const id = db.tx(() => {
+      const nid = Number(db.prepare('INSERT INTO recipients (name, kind, notes, active) VALUES (?, ?, ?, ?)').run(b.name, b.kind, b.notes, b.active).lastInsertRowid);
+      db.assignCode('recipients', nid);
+      return nid;
+    });
+    res.json({ id });
+  });
+  r.put('/recipients/:id', beheerder, (req, res) => {
+    const p = recipientOf(req.params.id);
+    const b = recipientBody(req, p);
+    if (db.prepare('SELECT 1 FROM recipients WHERE name = ? AND id != ?').get(b.name, p.id)) throw inv.bad('Deze ontvanger bestaat al');
+    db.tx(() => {
+      db.prepare('UPDATE recipients SET name = ?, kind = ?, notes = ?, active = ? WHERE id = ?').run(b.name, b.kind, b.notes, b.active, p.id);
+      if (b.name !== p.name) {
+        // Naam aangepast: uitgegeven spullen en historie volgen mee
+        db.prepare("UPDATE serial_items SET issued_to = ? WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").run(b.name, p.name);
+        db.prepare("UPDATE movements SET issued_to = ? WHERE issued_to = ? COLLATE NOCASE").run(b.name, p.name);
+      }
+    });
+    res.json({ ok: true });
+  });
+  r.delete('/recipients/:id', beheerder, (req, res) => {
+    const p = recipientOf(req.params.id);
+    const out = db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").get(p.name).n;
+    if (out) throw inv.bad(`${p.name} heeft nog ${out} serienummer${out === 1 ? '' : 's'} in bezit. Zet de ontvanger op inactief in plaats van verwijderen.`);
+    db.prepare('DELETE FROM recipients WHERE id = ?').run(p.id);
+    res.json({ ok: true });
+  });
+
   /**
    * Vergelijk force elements: per artikel het aantal in elk gekozen force element.
    * ids=1,2,3 (leeg = alle). Alleen artikelen die in minstens één ervan voorkomen.
@@ -483,6 +551,7 @@ function createApp(db) {
     const hit = inv.resolveCode(db, req.params.code);
     if (hit.type === 'article') return res.json({ type: 'article', article: articleDetail(hit.id) });
     if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, true) });
+    if (hit.type === 'recipient') return res.json({ type: 'recipient', recipient: recipientDetail(hit.id) });
     if (hit.type === 'serial') {
       const s = inv.getSerial(db, hit.id);
       return res.json({ type: 'serial', serialId: s.id, article: articleDetail(s.article_id) });
@@ -520,7 +589,7 @@ function createApp(db) {
   r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
 
   // ------------------------------------------------------------ historie
-  function movementsQuery({ article, location, type, user, fe, limit = 100, offset = 0 }) {
+  function movementsQuery({ article, location, type, user, fe, issued, limit = 100, offset = 0 }) {
     const where = [];
     const params = [];
     if (article) { where.push('m.article_id = ?'); params.push(Number(article)); }
@@ -532,6 +601,7 @@ function createApp(db) {
     }
     if (type) { where.push('m.type = ?'); params.push(String(type)); }
     if (user) { where.push('m.user_id = ?'); params.push(Number(user)); }
+    if (issued) { where.push('m.issued_to = ? COLLATE NOCASE'); params.push(String(issued)); }
     if (fe !== undefined && fe !== '') { where.push('(m.fe_id = ? OR m.to_fe_id = ?)'); params.push(Number(fe), Number(fe)); }
     return db.prepare(`SELECT m.*, a.article_number, a.name AS article_name, s.serial_number, u.username,
         COALESCE(f1.name, '') AS fe, f2.name AS to_fe
@@ -639,6 +709,12 @@ function createApp(db) {
       }
       const fen = feNames();
       items = rows.map((s) => ({ code: s.code, title: `SN ${s.serial_number}`, subtitle: s.name, extra: [s.article_number, fen.get(s.fe_id)].filter(Boolean).join(' · ') }));
+    } else if (type === 'recipients') {
+      const rows = req.query.all === '1'
+        ? db.prepare('SELECT * FROM recipients WHERE active = 1').all()
+        : (idList.length ? db.prepare(`SELECT * FROM recipients WHERE id IN (${ph()})`).all(...idList) : []);
+      rows.sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+      items = rows.map((p) => ({ code: p.code, title: p.name, subtitle: p.kind === 'persoon' ? '' : p.kind, extra: 'ontvanger' }));
     } else {
       throw inv.bad('Onbekend labeltype');
     }

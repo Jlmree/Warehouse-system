@@ -331,3 +331,55 @@ test('oude database: force element van het artikel gaat naar de voorraad', async
   db.close();
   require('../src/db').open(file).close(); // tweede keer openen: niets meer te migreren
 });
+
+test('ontvangers: kiezen of scannen bij uitgeven', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const loc = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: loc, quantity: 10 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: loc, serials: ['R1', 'R2'] });
+
+  // Eerder ingetypte naam verschijnt als voorstel
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, quantity: 1, issuedTo: 'Ploeg 1' });
+  let list = (await call('GET', '/api/recipients')).data;
+  assert.deepStrictEqual(list.unknown.map((u) => u.name), ['Ploeg 1']);
+
+  const p1 = (await call('POST', '/api/recipients', { name: 'Ploeg 1', kind: 'ploeg' })).data.id;
+  assert.strictEqual((await call('POST', '/api/recipients', { name: 'ploeg 1' })).status, 400, 'dubbele naam');
+  list = (await call('GET', '/api/recipients')).data;
+  assert.strictEqual(list.unknown.length, 0);
+  const rec = list.rows[0];
+  assert.match(rec.code, /^P\d{5}$/);
+  assert.strictEqual(rec.issues, 1);
+
+  // QR-code scannen geeft de ontvanger
+  const sc = (await call('GET', `/api/scan/${rec.code}`)).data;
+  assert.strictEqual(sc.type, 'recipient');
+  assert.strictEqual(sc.recipient.name, 'Ploeg 1');
+
+  // Uitgeven aan de ontvanger, ook een serienummer
+  const r1 = (await call('GET', '/api/scan/R1')).data.serialId;
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, quantity: 3, issuedTo: 'Ploeg 1' });
+  await call('POST', '/api/actions/issue', { serialItemId: r1, issuedTo: 'Ploeg 1' });
+  const d = (await call('GET', `/api/recipients/${p1}`)).data;
+  assert.deepStrictEqual(d.serials.map((s) => s.serial_number), ['R1']);
+  assert.deepStrictEqual(d.totals.map((x) => [x.name, x.quantity]), [['Zaklamp', 4]]);
+  assert.strictEqual((await call('GET', '/api/movements?issued=Ploeg%201')).data.length, 3);
+
+  // Hernoemen: uitgegeven spullen en historie gaan mee
+  await call('PUT', `/api/recipients/${p1}`, { name: 'Ploeg Noord' });
+  assert.strictEqual((await call('GET', `/api/recipients/${p1}`)).data.serials.length, 1);
+  assert.strictEqual((await call('GET', '/api/movements?issued=Ploeg%20Noord')).data.length, 3);
+
+  // Niet verwijderen zolang er een serienummer in bezit is
+  assert.strictEqual((await call('DELETE', `/api/recipients/${p1}`)).status, 400);
+  await call('PUT', `/api/recipients/${p1}`, { active: false });
+  assert.strictEqual((await call('GET', `/api/recipients/${p1}`)).data.active, 0);
+
+  // Labels
+  const pdf = await call('GET', `/api/labels?type=recipients&ids=${p1}`, undefined, { raw: true });
+  assert.strictEqual(pdf.status, 200);
+});

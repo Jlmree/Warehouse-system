@@ -111,6 +111,12 @@ async function loadFes(force) {
   if (!FES || force) FES = (await GET('/force-elements')).rows;
   return FES;
 }
+let RECIPIENTS = null;
+async function loadRecipients(force) {
+  if (!RECIPIENTS || force) RECIPIENTS = (await GET('/recipients')).rows;
+  return RECIPIENTS;
+}
+const KIND_ICON = { persoon: '👤', ploeg: '👥', eenheid: '🎖️', overig: '•' };
 const feNameOf = (id) => (id ? FES?.find((f) => f.id === Number(id))?.name || `FE #${id}` : '');
 /** Mag de ingelogde gebruiker in dit force element werken? (null = geen beperking) */
 const canFe = (id) => !state.user?.fes || state.user.fes.includes(Number(id));
@@ -320,6 +326,7 @@ const NAV = [
   { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
   { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
   { href: '#/fe', label: 'Force elements', ic: '◫', desktop: true },
+  { href: '#/ontvangers', label: 'Ontvangers', ic: '👥', desktop: true },
   { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
   { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
   { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
@@ -442,12 +449,28 @@ route(/^#\/?$/, async () => {
 route(/^#\/meer$/, async () => {
   put(main(), h('h1', 'Meer'), h('div', { class: 'card tight list' },
     h('a', { href: '#/fe' }, h('div', { class: 'main t' }, '◫ Force elements vergelijken')),
+    h('a', { href: '#/ontvangers' }, h('div', { class: 'main t' }, '🙋 Ontvangers (aan wie je uitgeeft)')),
     h('a', { href: '#/qr' }, h('div', { class: 'main t' }, '▦ QR-codes bekijken en printen')),
     h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
     h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
     can('admin') ? h('a', { href: '#/gebruikers' }, h('div', { class: 'main t' }, '👥 Gebruikers')) : null,
     h('a', { href: '#/account' }, h('div', { class: 'main t' }, `👤 Account (${state.user.username})`))));
 });
+
+/** Kaart van een ontvanger: wat heeft die nu in bezit. */
+function recipientCard(r, { header = true } = {}) {
+  const totals = r.totals || []; const serials = r.serials || [];
+  return h('div', { class: 'card' },
+    header ? [h('div', { class: 'row' }, h('div', { class: 'grow', style: 'font-weight:700;font-size:1.1rem' }, `${KIND_ICON[r.kind] || ''} ${r.name}`), r.active ? null : h('span', { class: 'badge' }, 'inactief')),
+      h('div', { class: 'muted small' }, r.kind, ' · ', h('span', { class: 'mono' }, r.code), r.notes ? ` · ${r.notes}` : '')] : null,
+    serials.length ? [h('h3', { style: 'margin:12px 0 4px;font-size:.95rem' }, `In bezit met serienummer (${serials.length})`),
+      h('div', { class: 'list', style: 'margin:0 -14px' }, serials.map((x) => h('a', { class: 'item', href: `#/artikel/${x.article_id}` },
+        h('div', { class: 'main' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, `${x.article_number} · SN ${x.serial_number} `, x.fe ? feBadge(x.fe) : null)))))] : null,
+    totals.length ? [h('h3', { style: 'margin:12px 0 4px;font-size:.95rem' }, 'Uitgegeven zonder serienummer (totaal)'),
+      h('div', { class: 'list', style: 'margin:0 -14px -14px' }, totals.map((x) => h('a', { class: 'item', href: `#/artikel/${x.article_id}` },
+        h('div', { class: 'main' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, `${x.article_number} · laatst ${fmtDate(x.last)}`)), h('b', `${x.quantity} ${x.unit || ''}`))))] : null,
+    !serials.length && !totals.length ? h('p', { class: 'muted', style: 'margin-bottom:0' }, 'Nog niets uitgegeven.') : null);
+}
 
 // ================================================================ scannen + mutaties
 let allLocations = null;
@@ -483,7 +506,7 @@ function locationSelect(onPick, { exclude } = {}) {
 const scanPage = { onScan: null, pending: null, pendingAction: null };
 
 route(/^#\/scan$/, async () => {
-  await Promise.all([loadLocations(true), loadFes(true)]);
+  await Promise.all([loadLocations(true), loadFes(true), loadRecipients(true)]);
   const flow = { stage: 'start' }; // start | article | location | action
   const codeInput = h('input', { placeholder: 'Scan of typ een code…', autocomplete: 'off', autocapitalize: 'characters', enterkeyhint: 'go' });
   const camBtn = h('button', { type: 'button' }, '📷 Camera');
@@ -544,12 +567,18 @@ route(/^#\/scan$/, async () => {
     put(panel);
     if (flow.stage === 'start') {
       panel.append(h('p', { class: 'hint' }, expectText()));
-      if (DEMO) panel.append(h('div', { class: 'notice small' }, 'In deze demo werkt de live camera niet. Tik op "Foto" om een QR-label te fotograferen, of typ een code, bijvoorbeeld A00001 (artikel) of L00002 (locatie).'));
+      if (DEMO) panel.append(h('div', { class: 'notice small' }, 'In deze demo werkt de live camera niet. Tik op "Foto" om een QR-label te fotograferen, of typ een code, bijvoorbeeld A00001 (artikel), L00002 (locatie) of P00001 (ontvanger).'));
       else if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
       flow.expect = 'start';
       return;
     }
     if (flow.stage === 'location') return drawLocation();
+    if (flow.stage === 'recipient') return drawRecipient();
+    if (flow.presetRecipient && flow.article) {
+      panel.append(h('div', { class: 'notice ok small row' },
+        h('span', { class: 'grow' }, `🙋 Je geeft uit aan ${flow.presetRecipient.name}. Scan het volgende artikel of tik op Uitgeven.`),
+        h('button', { class: 'link', onclick: () => { flow.presetRecipient = null; draw(); } }, 'Loslaten')));
+    }
     if (flow.presetLocation && flow.article) {
       panel.append(h('div', { class: 'notice ok small row' },
         h('span', { class: 'grow' }, `📍 Je werkt op ${flow.presetLocation.path}${flow.presetFe != null ? ` (${feNameOf(flow.presetFe) || 'geen force element'})` : ''}. Die wordt voorgesteld bij de volgende actie.`),
@@ -574,6 +603,14 @@ route(/^#\/scan$/, async () => {
       return;
     }
     drawAction();
+  }
+
+  function drawRecipient() {
+    const r = flow.recipient;
+    panel.append(recipientCard(r),
+      h('p', { class: 'hint' }, `Scan nu een artikel of serienummer om het aan ${r.name} uit te geven.`),
+      h('div', { class: 'row' }, h('a', { class: 'btn', href: `#/ontvanger/${r.id}` }, 'Ontvanger openen'), h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
+    flow.expect = 'start';
   }
 
   function drawLocation() {
@@ -628,6 +665,7 @@ route(/^#\/scan$/, async () => {
     const a = flow.article;
     flow.action = action;
     flow.from = flow.to = null; flow.qty = null; flow.fe = null; flow.toFe = undefined; flow.fromLoc = null;
+    if (action === 'uitgifte' && flow.presetRecipient && !flow.issuedTo) flow.issuedTo = flow.presetRecipient.name;
     const scannedSn = flow.serialId ? a.serials.find((x) => x.id === flow.serialId) : null;
     if (scannedSn && !canFe(scannedSn.fe_id) && action !== 'ontvangst') toast(`SN ${scannedSn.serial_number} hoort bij ${scannedSn.fe}; daarin mag je niet werken`, 'err');
     flow.serials = scannedSn && canFe(scannedSn.fe_id) ? [scannedSn.id] : [];
@@ -739,8 +777,29 @@ route(/^#\/scan$/, async () => {
 
     const note = h('input', { placeholder: 'Opmerking (optioneel)', value: flow.note || '' });
     note.addEventListener('input', () => { flow.note = note.value; });
-    const issued = h('input', { placeholder: 'Uitgegeven aan (naam, eenheid, …)', value: flow.issuedTo || '' });
-    issued.addEventListener('input', () => { flow.issuedTo = issued.value; });
+    // Aan wie: QR-code van de ontvanger scannen, kiezen uit de lijst, of zelf typen
+    const recipientPicker = () => {
+      const list = (RECIPIENTS || []).filter((r) => r.active);
+      const known = list.find((r) => r.name.toLowerCase() === String(flow.issuedTo || '').toLowerCase());
+      const other = h('input', { placeholder: 'Uitgegeven aan (naam, eenheid, …)', value: known ? '' : flow.issuedTo || '' });
+      other.addEventListener('input', () => { flow.issuedTo = other.value; });
+      if (!list.length) return h('div', h('div', { class: 'hint' }, 'Scan de QR-code van de ontvanger of typ een naam.'), other);
+      const groups = Object.keys(KIND_ICON).map((k) => [k, list.filter((r) => r.kind === k)]).filter(([, rs]) => rs.length);
+      const typing = !known && (flow.recipientOther || flow.issuedTo);
+      const sel = h('select', { 'aria-label': 'Ontvanger' },
+        h('option', { value: '' }, '— kies een ontvanger —'),
+        groups.map(([k, rs]) => h('optgroup', { label: { persoon: 'Personen', ploeg: 'Ploegen', eenheid: 'Eenheden', overig: 'Overig' }[k] },
+          rs.map((r) => h('option', { value: r.name, selected: known && known.id === r.id }, `${KIND_ICON[k]} ${r.name}`)))),
+        h('option', { value: '__other', selected: !!typing }, '✏️ Iemand anders (typen)…'));
+      other.hidden = !typing;
+      sel.addEventListener('change', () => {
+        flow.recipientOther = sel.value === '__other';
+        flow.issuedTo = flow.recipientOther ? other.value : sel.value;
+        draw();
+        if (flow.recipientOther) setTimeout(() => $('.step input[placeholder^="Uitgegeven aan"]')?.focus(), 30);
+      });
+      return h('div', h('div', { class: 'hint' }, 'Scan de QR-code van de ontvanger, of kies hieronder.'), h('div', { class: 'locpick' }, sel, other));
+    };
     const serialText = h('textarea', { placeholder: 'Serienummers, één per regel (of scan ze achter elkaar)' }, flow.serialText || '');
     serialText.addEventListener('input', () => { flow.serialText = serialText.value; });
 
@@ -761,7 +820,7 @@ route(/^#\/scan$/, async () => {
       locStep('to', 'Naar welke locatie?', transfer ? 'Scan de nieuwe locatie (of dezelfde als je alleen overdraagt).' : 'Scan de nieuwe locatie.', transfer ? undefined : flow.from?.id);
     } else if (act === 'uitgifte') {
       if (a.serial_tracked) serialStep(true); else { fromStep(); qtyStep('Aantal', flow.from ? flow.from.quantity : null, 1); }
-      if (ready) box.append(stepEl(n++, 'cur', 'Aan wie?', issued));
+      if (ready) { flow.expect = 'recipient'; box.append(stepEl(n++, flow.issuedTo ? 'done' : 'cur', 'Aan wie?', recipientPicker())); }
     } else if (act === 'telling') {
       locStep('to', 'Welke locatie tel je?', 'Scan de locatie die je telt.');
       if (flow.to && flow.fe == null) flow.fe = defaultFe(a, flow.to.id);
@@ -800,9 +859,9 @@ route(/^#\/scan$/, async () => {
       feedback(true);
       const msg = flow.countMsg || `${MOVE_LABEL[act]} opgeslagen`;
       const fresh = await GET(`/articles/${a.id}`);
-      const keepLoc = flow.presetLocation; const keepFe = flow.presetFe;
+      const keepLoc = flow.presetLocation; const keepFe = flow.presetFe; const keepRc = flow.presetRecipient;
       reset(msg);
-      flow.stage = 'article'; flow.article = fresh; flow.presetLocation = keepLoc; flow.presetFe = keepFe;
+      flow.stage = 'article'; flow.article = fresh; flow.presetLocation = keepLoc; flow.presetFe = keepFe; flow.presetRecipient = keepRc;
       draw();
     } catch (e) {
       feedback(false); toast(e.message, 'err'); btn.disabled = false;
@@ -825,6 +884,12 @@ route(/^#\/scan$/, async () => {
     let hit;
     try { hit = await GET(`/scan/${encodeURIComponent(code)}`); } catch (e) { feedback(false); toast(e.message, 'err'); return; }
     feedback(true);
+    if (hit.type === 'recipient') {
+      const rc = hit.recipient;
+      if (!rc.active) toast(`${rc.name} staat op inactief`, 'err');
+      if (flow.action === 'uitgifte') { flow.issuedTo = rc.name; flow.recipientOther = false; draw(); return; }
+      reset(); flow.stage = 'recipient'; flow.recipient = rc; draw(); return;
+    }
     if (hit.type === 'location') {
       const loc = { id: hit.location.id, path: hit.location.path };
       if (flow.expect === 'location') {
@@ -861,8 +926,10 @@ route(/^#\/scan$/, async () => {
     // Locatie gescand en daarna artikel: direct ontvangen-op-locatie aanbieden
     const pl = flow.stage === 'location' ? { id: flow.location.id, path: flow.location.path } : (flow.action ? null : flow.presetLocation);
     const pfe = flow.stage === 'location' || flow.action ? null : flow.presetFe;
+    const prc = flow.stage === 'recipient' ? flow.recipient : flow.presetRecipient || null;
     reset();
-    flow.stage = 'article'; flow.article = article; flow.serialId = serialId; flow.presetLocation = pl; flow.presetFe = pfe ?? null;
+    flow.stage = 'article'; flow.article = article; flow.serialId = serialId; flow.presetLocation = pl; flow.presetFe = pfe ?? null; flow.presetRecipient = prc;
+    if (prc && can('gebruiker')) { startAction('uitgifte'); return; }
     draw();
   };
 
@@ -1248,6 +1315,67 @@ route(/^#\/fe$/, async () => {
 });
 
 // ================================================================ historie
+// ================================================================ ontvangers
+function editRecipient(r, kinds) {
+  formDialog(r ? `Ontvanger ${r.name}` : 'Nieuwe ontvanger', [
+    { name: 'name', label: 'Naam (persoon, ploeg of eenheid)', value: r?.name || '' },
+    { name: 'kind', label: 'Soort', type: 'select', value: r?.kind || 'persoon', options: kinds.map((k) => ({ value: k, label: `${KIND_ICON[k]} ${k}` })) },
+    { name: 'notes', label: 'Opmerking (optioneel)', value: r?.notes || '' },
+    ...(r ? [{ name: 'active', label: 'Actief (staat in de keuzelijst bij Uitgeven)', type: 'checkbox', value: !!r.active }] : []),
+  ], async (v) => {
+    if (r) await PUT(`/recipients/${r.id}`, v); else await POST('/recipients', v);
+    await loadRecipients(true); toast('Opgeslagen', 'ok'); render();
+  });
+}
+
+route(/^#\/ontvangers$/, async () => {
+  const { rows, unknown, kinds } = await GET('/recipients');
+  RECIPIENTS = rows;
+  const q = h('input', { type: 'search', placeholder: 'Zoek ontvanger…' });
+  const list = h('div', { class: 'card tight list' });
+  const draw = () => {
+    const w = q.value.toLowerCase();
+    const hits = rows.filter((r) => !w || r.name.toLowerCase().includes(w) || r.code.toLowerCase() === w);
+    put(list, hits.length ? hits.map((r) => h('div', { class: 'item' },
+      h('a', { class: 'main', href: `#/ontvanger/${r.id}`, style: 'color:inherit;text-decoration:none' },
+        h('div', { class: 't' }, `${KIND_ICON[r.kind] || ''} ${r.name}`, r.active ? '' : ' (inactief)'),
+        h('div', { class: 's' }, `${r.code} · ${r.serials_out} serienummer${r.serials_out === 1 ? '' : 's'} in bezit · ${r.issues} uitgifte${r.issues === 1 ? '' : 's'}`)),
+      h('button', { title: 'Label printen', onclick: () => labelDialog('recipients', { ids: r.id }, 1) }, '🏷️'),
+      can('beheerder') ? h('button', { title: 'Bewerken', onclick: () => editRecipient(r, kinds) }, '✏️') : null))
+      : h('p', { class: 'center muted', style: 'padding:16px' }, rows.length ? 'Niets gevonden.' : 'Nog geen ontvangers. Voeg personen of ploegen toe, dan kun je ze bij Uitgeven kiezen of hun QR-code scannen.'));
+  };
+  q.addEventListener('input', debounce(draw, 100));
+  put(main(),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Ontvangers'),
+      can('beheerder') ? h('button', { class: 'primary', onclick: () => editRecipient(null, kinds) }, '+ Ontvanger') : null),
+    h('p', { class: 'muted small' }, 'Personen, ploegen of eenheden waaraan je materiaal uitgeeft. Elke ontvanger heeft een eigen QR-code: scan die bij Uitgeven, of scan hem eerst en daarna de artikelen.'),
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, q), rows.some((r) => r.active) ? h('button', { onclick: () => labelDialog('recipients', { all: 1 }, rows.filter((r) => r.active).length) }, '🏷️ Labels') : null),
+    list,
+    unknown.length && can('beheerder') ? h('div', { class: 'card' },
+      h('h2', { style: 'margin-top:0' }, 'Namen uit eerdere uitgiftes'),
+      h('p', { class: 'small muted' }, 'Deze namen zijn eerder ingetypt bij Uitgeven. Voeg ze toe als ontvanger om ze voortaan te kunnen kiezen of scannen.'),
+      h('div', { class: 'list', style: 'margin:0 -14px -14px' }, unknown.map((u) => h('div', { class: 'item' },
+        h('div', { class: 'main' }, h('div', { class: 't' }, u.name), h('div', { class: 's' }, `${u.issues} uitgifte${u.issues === 1 ? '' : 's'}`)),
+        h('button', { onclick: async () => { await POST('/recipients', { name: u.name, kind: /ploeg|team|groep/i.test(u.name) ? 'ploeg' : 'persoon' }); toast(`${u.name} toegevoegd`, 'ok'); render(); } }, 'Toevoegen'))))) : null);
+  draw();
+});
+
+route(/^#\/ontvanger\/(\d+)$/, async (id) => {
+  const [r, { kinds }] = await Promise.all([GET(`/recipients/${id}`), GET('/recipients')]);
+  const moves = await GET(`/movements?limit=100&issued=${encodeURIComponent(r.name)}`);
+  put(main(),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, r.name),
+      h('button', { onclick: () => labelDialog('recipients', { ids: r.id }, 1) }, '🏷️ Label'),
+      can('beheerder') ? h('button', { onclick: () => editRecipient(r, kinds) }, '✏️ Bewerken') : null),
+    h('div', { class: 'card detailcard' }, qrBox(r.code, 120), h('div', { class: 'small grow' },
+      h('p', { class: 'muted', style: 'margin-top:0' }, `${KIND_ICON[r.kind] || ''} ${r.kind} · `, h('span', { class: 'mono' }, r.code), r.active ? '' : ' · inactief', r.notes ? ` · ${r.notes}` : ''),
+      h('p', 'Scan deze code bij Uitgeven om dit als ontvanger in te vullen. Scan je hem op het scanscherm, dan worden de volgende artikelen aan deze ontvanger uitgegeven.'),
+      can('gebruiker') ? h('button', { class: 'primary', onclick: () => { scanPage.pending = r.code; go('#/scan'); } }, '⬆️ Uitgeven aan ' + r.name) : null)),
+    recipientCard(r, { header: false }),
+    h('h2', 'Historie'),
+    h('div', { class: 'card tight list' }, moves.length ? moves.map((m) => movementLine(m)) : h('p', { class: 'center muted', style: 'padding:16px' }, 'Nog geen uitgiftes.')));
+});
+
 route(/^#\/historie$/, async () => {
   const type = h('select', h('option', { value: '' }, 'Alle soorten'), Object.entries(MOVE_LABEL).map(([k, v]) => h('option', { value: k }, v)));
   const fes = await loadFes(true);

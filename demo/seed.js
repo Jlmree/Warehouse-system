@@ -78,6 +78,11 @@ async function seed(fetchFn) {
     await call('POST', '/actions/receive', { articleId: ids[nr], locationId: loc['Kast 2/Plank 2'], quantity: qty });
   }
 
+  // Ontvangers: aan wie wordt uitgegeven (met eigen QR-code P0000x)
+  for (const [name, kind] of [['Ploeg 1', 'ploeg'], ['Ploeg 2', 'ploeg'], ['Ploeg 3', 'ploeg'], ['J. de Vries', 'persoon'], ['P. Jansen', 'persoon'], ['Werkplaats', 'overig']]) {
+    await call('POST', '/recipients', { name, kind });
+  }
+
   // Een paar mutaties zodat de historie niet leeg is.
   await call('POST', '/actions/issue', { articleId: ids['10000400019'], fromLocationId: loc['Kast 1/Plank 3'], feId: fe['FE Charlie'], quantity: 2, issuedTo: 'Ploeg 2' });
   await call('POST', '/actions/move', { articleId: ids['10000400105'], fromLocationId: loc['Stelling A/Plank 2'], feId: fe['FE Alpha'], toLocationId: loc['Stelling A/Plank 3'], quantity: 5 });

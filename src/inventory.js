@@ -38,11 +38,11 @@ function getSerial(db, id) {
 
 function logMovement(db, m) {
   db.prepare(`INSERT INTO movements
-    (user_id, type, article_id, serial_item_id, from_location_id, to_location_id, quantity, fe_id, to_fe_id, note)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    (user_id, type, article_id, serial_item_id, from_location_id, to_location_id, quantity, fe_id, to_fe_id, issued_to, note)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     m.userId ?? null, m.type, m.articleId ?? null, m.serialItemId ?? null,
     m.fromLocationId ?? null, m.toLocationId ?? null, m.quantity ?? 0, m.feId ?? 0,
-    m.toFeId != null && m.toFeId !== (m.feId ?? 0) ? m.toFeId : null, m.note ?? '');
+    m.toFeId != null && m.toFeId !== (m.feId ?? 0) ? m.toFeId : null, m.issuedTo ?? '', m.note ?? '');
 }
 
 // ---------------------------------------------------------------- force elements
@@ -188,7 +188,7 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, quantity, is
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
       checkFe(db, allowed, s.fe_id);
       db.prepare("UPDATE serial_items SET status = 'uitgegeven', location_id = NULL, issued_to = ? WHERE id = ?").run(to, s.id);
-      logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: 1, feId: s.fe_id, note: fullNote });
+      logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: 1, feId: s.fe_id, issuedTo: to, note: fullNote });
       return {};
     }
     const a = getArticle(db, articleId);
@@ -200,7 +200,7 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, quantity, is
     const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op deze locatie liggen er maar ${have}`);
     setStock(db, a.id, fromLocationId, fe, have - qty);
-    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, quantity: qty, feId: fe, note: fullNote });
+    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, quantity: qty, feId: fe, issuedTo: to, note: fullNote });
     return {};
   });
 }
@@ -292,6 +292,7 @@ function resolveCode(db, raw) {
   if (/^A\d{5,}$/.test(upper) && (r = tryCode('articles'))) return { type: 'article', id: r.id };
   if (/^L\d{5,}$/.test(upper) && (r = tryCode('locations'))) return { type: 'location', id: r.id };
   if (/^S\d{5,}$/.test(upper) && (r = tryCode('serial_items'))) return { type: 'serial', id: r.id };
+  if (/^P\d{5,}$/.test(upper) && (r = tryCode('recipients'))) return { type: 'recipient', id: r.id };
   r = db.prepare('SELECT id FROM articles WHERE article_number = ?').get(code);
   if (r) return { type: 'article', id: r.id };
   // Getypt met spaties, punten of streepjes (bijv. 10000 123 456): probeer alleen de cijfers.

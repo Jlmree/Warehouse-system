@@ -103,13 +103,25 @@ CREATE TABLE IF NOT EXISTS movements (
   quantity         INTEGER NOT NULL DEFAULT 0,
   fe_id            INTEGER NOT NULL DEFAULT 0,
   to_fe_id         INTEGER,
+  issued_to        TEXT NOT NULL DEFAULT '',
   note             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_movements_article ON movements(article_id);
 CREATE INDEX IF NOT EXISTS idx_movements_created ON movements(created_at);
+
+-- Ontvangers: personen, ploegen of eenheden waaraan wordt uitgegeven (QR-code P00001)
+CREATE TABLE IF NOT EXISTS recipients (
+  id         INTEGER PRIMARY KEY,
+  code       TEXT UNIQUE,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind       TEXT NOT NULL DEFAULT 'persoon',
+  notes      TEXT NOT NULL DEFAULT '',
+  active     INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
 
-const PREFIX = { articles: 'A', locations: 'L', serial_items: 'S' };
+const PREFIX = { articles: 'A', locations: 'L', serial_items: 'S', recipients: 'P' };
 
 const columns = (db, table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
 
@@ -152,6 +164,14 @@ function migrate(db) {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_stock_fe ON stock(fe_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_serial_fe ON serial_items(fe_id)');
+  if (!columns(db, 'movements').includes('issued_to')) {
+    db.exec("ALTER TABLE movements ADD COLUMN issued_to TEXT NOT NULL DEFAULT ''");
+    // Oude uitgiftes: naam staat in de opmerking als "Aan: naam"
+    for (const m of db.prepare("SELECT id, note FROM movements WHERE type = 'uitgifte' AND note LIKE 'Aan: %'").all()) {
+      db.prepare('UPDATE movements SET issued_to = ? WHERE id = ?').run(m.note.slice(5).split(' — ')[0].trim(), m.id);
+    }
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_movements_issued ON movements(issued_to)');
 }
 
 function open(file) {
