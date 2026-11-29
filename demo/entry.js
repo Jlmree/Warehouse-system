@@ -7,8 +7,10 @@ const sqlite = require('./shims/sqlite');
 const express = require('./shims/express');
 const { seed } = require('./seed');
 
-const DB_KEY = 'wms.demo.db';
-const COOKIE_KEY = 'wms.demo.cookie';
+// Verhoog DEMO_VERSION als de voorbeelddata verandert: oude opgeslagen demo's beginnen dan opnieuw.
+const DEMO_VERSION = 3;
+const DB_KEY = `wms.demo.db.v${DEMO_VERSION}`;
+const COOKIE_KEY = `wms.demo.cookie.v${DEMO_VERSION}`;
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -35,6 +37,7 @@ window.WMS_DEMO_RESET = () => {
 };
 
 (async () => {
+  for (const old of ['wms.demo.db', 'wms.demo.cookie', ...[1, 2].flatMap((v) => [`wms.demo.db.v${v}`, `wms.demo.cookie.v${v}`])]) store.del(old);
   const SQL = await initSqlJs();
   let saved = null;
   const raw = store.get(DB_KEY);
