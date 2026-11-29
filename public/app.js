@@ -826,7 +826,8 @@ route(/^#\/artikelen$/, async () => {
       h('button', { onclick: () => {
         if (selected.size) labelDialog('articles', { ids: [...selected].join(',') }, selected.size);
         else labelDialog('articles', { all: 1, fe: fe.value }, fe.value ? undefined : total);
-      } }, '🏷️ Labels')),
+      } }, '🏷️ Labels'),
+      h('button', { title: 'Labels voor alle serienummers (van het gekozen force element)', onclick: () => labelDialog('serials', { all: 1, fe: fe.value }) }, '🏷️ Serie-labels')),
     listEl);
   load(false);
 });
@@ -1107,7 +1108,8 @@ route(/^#\/import$/, async () => {
         e.target.disabled = true;
         try { showResult(await api('POST', '/import?commit=1', buf)); allLocations = null; toast('Import opgeslagen', 'ok'); } catch (x) { toast(x.message, 'err'); e.target.disabled = false; }
       } }, 'Importeren') : null,
-      !r.dryRun ? h('div', { class: 'row', style: 'margin-top:12px' }, h('a', { class: 'btn', href: '#/artikelen' }, 'Naar artikelen'), h('button', { onclick: () => labelDialog('articles', { all: 1 }) }, '🏷️ Alle artikellabels')) : null));
+      !r.dryRun ? h('div', { class: 'row', style: 'margin-top:12px' }, h('a', { class: 'btn', href: '#/artikelen' }, 'Naar artikelen'), h('button', { onclick: () => labelDialog('articles', { all: 1 }) }, '🏷️ Alle artikellabels'),
+        s.serialsCreated ? h('button', { onclick: () => labelDialog('serials', { all: 1 }) }, '🏷️ Alle serie-labels') : null) : null));
   };
   file.addEventListener('change', async () => {
     const f = file.files[0];

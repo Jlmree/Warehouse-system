@@ -74,6 +74,10 @@ test('volledige flow', async (t) => {
   const again = (await call('POST', '/api/import', xlsx)).data;
   assert.strictEqual(again.stats.existingAdded, 1, 'waarschuwing bij opnieuw importeren van bulkartikel');
   assert.ok(again.warnings.some((w) => w.message.includes('opgeteld')));
+  assert.strictEqual(again.stats.skipped, 1 + 3, 'lege regel en drie al bestaande serienummers tellen als overgeslagen');
+  const snPdf = await call('GET', '/api/labels?type=serials&all=1', undefined, { raw: true });
+  assert.strictEqual(snPdf.status, 200, 'alle serie-labels in één keer');
+  assert.ok(Buffer.from(await snPdf.arrayBuffer()).toString('latin1').startsWith('%PDF'));
   const arts = (await call('GET', '/api/articles')).data.rows;
   assert.strictEqual(arts.length, 2);
   const kabel = arts.find((a) => a.article_number === '100-1');

@@ -507,6 +507,11 @@ function createApp(db) {
       let rows;
       if (req.query.article) {
         rows = db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.article_id = ? AND s.status != 'afgeschreven' ORDER BY s.serial_number").all(Number(req.query.article));
+      } else if (req.query.all === '1') {
+        // Alle serienummers (eventueel van één force element), niet de afgeschreven.
+        rows = req.query.fe
+          ? db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' AND a.force_element = ? ORDER BY a.article_number, s.serial_number").all(String(req.query.fe))
+          : db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' ORDER BY a.article_number, s.serial_number").all();
       } else {
         rows = idList.length ? db.prepare(`SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.id IN (${ph()}) ORDER BY a.article_number, s.serial_number`).all(...idList) : [];
       }

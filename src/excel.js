@@ -203,7 +203,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
           if (qty && qty !== serials.length) warn(r.row, `Aantal (${qty}) komt niet overeen met het aantal serienummers (${serials.length}); serienummers gebruikt`);
           for (const sn of serials) {
             const ex = db.prepare('SELECT id FROM serial_items WHERE article_id = ? AND serial_number = ?').get(art.id, sn);
-            if (ex) { warn(r.row, `Serienummer ${sn} van ${nr} bestaat al; overgeslagen`); continue; }
+            if (ex) { stats.skipped++; warn(r.row, `Serienummer ${sn} van ${nr} bestaat al; overgeslagen`); continue; }
             const id = inv.createSerial(db, art.id, sn, loc);
             inv.logMovement(db, { userId, type: 'import', articleId: art.id, serialItemId: id, toLocationId: loc, quantity: 1, note: `Excel-import rij ${r.row}` });
             stats.serialsCreated++;
