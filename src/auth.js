@@ -53,10 +53,17 @@ function loadUser(db) {
     SELECT u.id, u.username, u.display_name, u.role FROM sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.token = ? AND s.expires_at > ? AND u.active = 1`);
+  const feQ = db.prepare('SELECT fe_id FROM user_force_elements WHERE user_id = ?');
   return (req, _res, next) => {
     const token = parseCookies(req.headers.cookie)[COOKIE];
     req.sessionToken = token;
     req.user = token ? q.get(token, new Date().toISOString()) || null : null;
+    if (req.user) {
+      // Force elements waarin deze gebruiker mag werken; null = alle (admin altijd alle).
+      const ids = req.user.role === 'admin' ? [] : feQ.all(req.user.id).map((r) => r.fe_id);
+      req.user.fes = ids.length ? ids : null;
+      req.allowedFes = req.user.fes ? new Set(req.user.fes) : null;
+    }
     next();
   };
 }

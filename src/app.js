@@ -79,9 +79,21 @@ function createApp(db) {
   });
 
   // ------------------------------------------------------------ gebruikers
+  const userFes = db.prepare('SELECT fe_id FROM user_force_elements WHERE user_id = ?');
   r.get('/users', admin, (_req, res) => {
-    res.json(db.prepare('SELECT id, username, display_name, role, active, created_at FROM users ORDER BY username').all());
+    res.json(db.prepare('SELECT id, username, display_name, role, active, created_at FROM users ORDER BY username').all()
+      .map((u) => ({ ...u, fes: userFes.all(u.id).map((x) => x.fe_id) })));
   });
+
+  /** Zet de force elements waarin een gebruiker mag werken (leeg = alle). */
+  function setUserFes(userId, feIds) {
+    if (!Array.isArray(feIds)) return;
+    const ids = [...new Set(feIds.map(Number).filter(Boolean))];
+    for (const id of ids) inv.feIdOf(db, id);
+    db.prepare('DELETE FROM user_force_elements WHERE user_id = ?').run(userId);
+    const ins = db.prepare('INSERT INTO user_force_elements (user_id, fe_id) VALUES (?, ?)');
+    for (const id of ids) ins.run(userId, id);
+  }
 
   r.post('/users', admin, (req, res) => {
     const username = str(req.body.username, 50);
@@ -93,6 +105,7 @@ function createApp(db) {
     if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw inv.bad('Gebruikersnaam bestaat al');
     const id = db.prepare('INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)')
       .run(username, str(req.body.displayName, 80) || username, auth.hashPassword(pw), role).lastInsertRowid;
+    setUserFes(Number(id), req.body.feIds);
     res.json({ id: Number(id) });
   });
 
@@ -109,6 +122,7 @@ function createApp(db) {
       if (String(req.body.password).length < 8) throw inv.bad('Wachtwoord moet minstens 8 tekens zijn');
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(auth.hashPassword(String(req.body.password)), u.id);
     }
+    setUserFes(u.id, req.body.feIds);
     if (!active || req.body.password) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
     res.json({ ok: true });
   });
@@ -123,15 +137,82 @@ function createApp(db) {
       serialsInStock: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'op_voorraad'").get().n,
       serialsIssued: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven'").get().n,
     };
-    const low = db.prepare(`SELECT * FROM (SELECT a.id, a.article_number, a.name, a.force_element, a.min_stock, ${inv.TOTAL_SQL} AS total
+    const low = db.prepare(`SELECT * FROM (SELECT a.id, a.article_number, a.name, a.min_stock, ${inv.TOTAL_SQL} AS total
       FROM articles a WHERE a.min_stock > 0) WHERE total < min_stock ORDER BY (total * 1.0 / min_stock), article_number LIMIT 100`).all();
     const recent = movementsQuery({ limit: 15 }).map((m) => withPaths(m, paths));
     res.json({ counts, low, recent });
   });
 
   // ------------------------------------------------------------ artikelen
+  // ------------------------------------------------------------ force elements
+  const FE_STATS = `
+    (SELECT COUNT(*) FROM (SELECT article_id FROM stock WHERE fe_id = f.id
+       UNION SELECT article_id FROM serial_items WHERE fe_id = f.id AND status = 'op_voorraad')) AS articles,
+    (SELECT COALESCE(SUM(quantity),0) FROM stock WHERE fe_id = f.id)
+      + (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'op_voorraad') AS units,
+    (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'uitgegeven') AS issued`;
   r.get('/force-elements', lezer, (_req, res) => {
-    res.json(db.prepare("SELECT force_element AS name, COUNT(*) AS n FROM articles WHERE force_element != '' GROUP BY force_element ORDER BY force_element").all());
+    const rows = db.prepare(`SELECT f.*, ${FE_STATS} FROM force_elements f`).all()
+      .sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+    const none = db.prepare(`SELECT 0 AS id, '' AS name, ${FE_STATS.replace(/f\.id/g, '0')}`).get();
+    res.json({ rows, none });
+  });
+
+  r.post('/force-elements', beheerder, (req, res) => {
+    const name = str(req.body.name, 100);
+    if (!name) throw inv.bad('Naam is verplicht');
+    if (db.prepare('SELECT 1 FROM force_elements WHERE name = ?').get(name)) throw inv.bad('Dit force element bestaat al');
+    const id = Number(db.prepare('INSERT INTO force_elements (name, notes) VALUES (?, ?)').run(name, str(req.body.notes, 1000)).lastInsertRowid);
+    res.json({ id });
+  });
+
+  r.put('/force-elements/:id', beheerder, (req, res) => {
+    const id = inv.feIdOf(db, req.params.id);
+    if (!id) throw inv.notFound('Force element niet gevonden');
+    const f = db.prepare('SELECT * FROM force_elements WHERE id = ?').get(id);
+    const name = req.body.name != null ? str(req.body.name, 100) : f.name;
+    if (!name) throw inv.bad('Naam is verplicht');
+    if (db.prepare('SELECT 1 FROM force_elements WHERE name = ? AND id != ?').get(name, id)) throw inv.bad('Dit force element bestaat al');
+    db.prepare('UPDATE force_elements SET name = ?, notes = ? WHERE id = ?').run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, id);
+    res.json({ ok: true });
+  });
+
+  r.delete('/force-elements/:id', beheerder, (req, res) => {
+    const id = inv.feIdOf(db, req.params.id);
+    if (!id) throw inv.notFound('Force element niet gevonden');
+    const used = db.prepare('SELECT COUNT(*) n FROM stock WHERE fe_id = ?').get(id).n
+      + db.prepare("SELECT COUNT(*) n FROM serial_items WHERE fe_id = ? AND status != 'afgeschreven'").get(id).n;
+    if (used) throw inv.bad('Dit force element heeft nog voorraad of serienummers');
+    db.prepare('DELETE FROM force_elements WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  /**
+   * Vergelijk force elements: per artikel het aantal in elk gekozen force element.
+   * ids=1,2,3 (leeg = alle). Alleen artikelen die in minstens één ervan voorkomen.
+   */
+  r.get('/force-elements/compare', lezer, (req, res) => {
+    let fes = db.prepare('SELECT id, name FROM force_elements').all();
+    const ids = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
+    if (ids.length) fes = fes.filter((f) => ids.includes(f.id));
+    fes.sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
+    const want = new Set(fes.map((f) => f.id));
+    const per = new Map();
+    const addQ = (aid, fe, q) => {
+      if (!want.has(fe)) return;
+      if (!per.has(aid)) per.set(aid, {});
+      per.get(aid)[fe] = (per.get(aid)[fe] || 0) + q;
+    };
+    for (const x of db.prepare('SELECT article_id, fe_id, SUM(quantity) q FROM stock GROUP BY article_id, fe_id').all()) addQ(x.article_id, x.fe_id, x.q);
+    for (const x of db.prepare("SELECT article_id, fe_id, COUNT(*) q FROM serial_items WHERE status = 'op_voorraad' GROUP BY article_id, fe_id").all()) addQ(x.article_id, x.fe_id, x.q);
+    const arts = db.prepare('SELECT id, code, article_number, name, unit, serial_tracked FROM articles').all();
+    const rows = arts.filter((a) => per.has(a.id)).map((a) => {
+      const q = {};
+      for (const f of fes) q[f.id] = per.get(a.id)[f.id] || 0;
+      const vals = Object.values(q);
+      return { ...a, q, max: Math.max(...vals), min: Math.min(...vals) };
+    }).sort((x, y) => x.article_number.localeCompare(y.article_number, 'nl', { numeric: true }));
+    res.json({ fes, rows, differences: rows.filter((x) => x.max !== x.min).length });
   });
 
   r.get('/articles', lezer, (req, res) => {
@@ -139,13 +220,25 @@ function createApp(db) {
     const params = [];
     const q = str(req.query.q, 100);
     if (q) {
-      where.push(`(a.article_number LIKE ? OR a.name LIKE ? OR a.code = ? OR a.force_element LIKE ?
+      where.push(`(a.article_number LIKE ? OR a.name LIKE ? OR a.code = ?
+        OR EXISTS (SELECT 1 FROM force_elements f WHERE f.name LIKE ? AND (
+          EXISTS (SELECT 1 FROM stock st WHERE st.article_id = a.id AND st.fe_id = f.id)
+          OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.fe_id = f.id AND s.status = 'op_voorraad')))
         OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.serial_number LIKE ?))`);
       const like = `%${q.replace(/[%_]/g, (m) => '\\' + m)}%`;
       params.push(like, like, q.toUpperCase(), like, like);
     }
-    if (req.query.fe) { where.push('a.force_element = ?'); params.push(str(req.query.fe)); }
-    let sql = `SELECT a.*, ${inv.TOTAL_SQL} AS total,
+    const fe = req.query.fe !== undefined && req.query.fe !== '' ? Number(req.query.fe) : null;
+    if (fe != null) {
+      where.push(`(EXISTS (SELECT 1 FROM stock st WHERE st.article_id = a.id AND st.fe_id = ${fe | 0})
+        OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.fe_id = ${fe | 0} AND s.status = 'op_voorraad'))`);
+    }
+    const feTotal = fe != null ? `, (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = a.id AND st.fe_id = ${fe | 0})
+      + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = a.id AND s.fe_id = ${fe | 0} AND s.status = 'op_voorraad') AS fe_total` : '';
+    let sql = `SELECT a.*, ${inv.TOTAL_SQL} AS total${feTotal},
+      (SELECT GROUP_CONCAT(name, ', ') FROM (SELECT DISTINCT f.name FROM force_elements f WHERE
+        EXISTS (SELECT 1 FROM stock st WHERE st.article_id = a.id AND st.fe_id = f.id)
+        OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.fe_id = f.id AND s.status = 'op_voorraad') ORDER BY f.name)) AS fes,
       (SELECT COUNT(*) FROM stock st WHERE st.article_id = a.id) + (SELECT COUNT(DISTINCT location_id) FROM serial_items s WHERE s.article_id = a.id AND s.status = 'op_voorraad') AS location_count
       FROM articles a ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
     sql = sql.replace(/LIKE \?/g, "LIKE ? ESCAPE '\\'");
@@ -157,21 +250,36 @@ function createApp(db) {
     res.json({ total, rows });
   });
 
+  const feNames = () => new Map(db.prepare('SELECT id, name FROM force_elements').all().map((f) => [f.id, f.name]));
+
   function articleDetail(id) {
     const a = db.prepare(`SELECT a.*, ${inv.TOTAL_SQL} AS total FROM articles a WHERE a.id = ?`).get(id);
     if (!a) throw inv.notFound('Artikel niet gevonden');
     const paths = inv.locationPaths(db);
-    a.stock = db.prepare('SELECT location_id, quantity FROM stock WHERE article_id = ?').all(a.id)
-      .map((s) => ({ ...s, location: paths.get(s.location_id) }))
-      .sort((x, y) => x.location.localeCompare(y.location, 'nl', { numeric: true }));
+    const fen = feNames();
+    const byFeLoc = (x, y) => (fen.get(x.fe_id) || '~').localeCompare(fen.get(y.fe_id) || '~', 'nl', { numeric: true })
+      || x.location.localeCompare(y.location, 'nl', { numeric: true });
+    a.stock = db.prepare('SELECT location_id, fe_id, quantity FROM stock WHERE article_id = ?').all(a.id)
+      .map((s) => ({ ...s, location: paths.get(s.location_id), fe: fen.get(s.fe_id) || '' }))
+      .sort(byFeLoc);
     a.serials = db.prepare('SELECT * FROM serial_items WHERE article_id = ? ORDER BY status, serial_number').all(a.id)
-      .map((s) => ({ ...s, location: paths.get(s.location_id) || '' }));
+      .map((s) => ({ ...s, location: paths.get(s.location_id) || '', fe: fen.get(s.fe_id) || '' }));
     if (a.serial_tracked) {
+      // Stuks op voorraad per locatie en force element
       const per = new Map();
-      for (const s of a.serials) if (s.status === 'op_voorraad') per.set(s.location_id, (per.get(s.location_id) || 0) + 1);
-      a.stock = [...per].map(([lid, q]) => ({ location_id: lid, quantity: q, location: paths.get(lid) }))
-        .sort((x, y) => x.location.localeCompare(y.location, 'nl', { numeric: true }));
+      for (const s of a.serials) {
+        if (s.status !== 'op_voorraad') continue;
+        const k = `${s.location_id}|${s.fe_id}`;
+        per.set(k, (per.get(k) || 0) + 1);
+      }
+      a.stock = [...per].map(([k, q]) => { const [lid, fe] = k.split('|').map(Number); return { location_id: lid, fe_id: fe, quantity: q, location: paths.get(lid), fe: fen.get(fe) || '' }; })
+        .sort(byFeLoc);
     }
+    // Totaal per force element
+    const perFe = new Map();
+    for (const s of a.stock) perFe.set(s.fe_id, (perFe.get(s.fe_id) || 0) + s.quantity);
+    a.perFe = [...perFe].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }))
+      .sort((x, y) => (x.fe || '~').localeCompare(y.fe || '~', 'nl', { numeric: true }));
     return a;
   }
 
@@ -181,7 +289,6 @@ function createApp(db) {
     const f = {
       article_number: body.article_number != null ? str(body.article_number, 100) : existing.article_number,
       name: body.name != null ? str(body.name, 300) : existing.name,
-      force_element: body.force_element != null ? str(body.force_element, 100) : existing.force_element ?? '',
       description: body.description != null ? str(body.description, 2000) : existing.description ?? '',
       unit: body.unit != null ? str(body.unit, 20) || 'st' : existing.unit ?? 'st',
       min_stock: body.min_stock != null ? inv.int(body.min_stock || 0, 'Minimumvoorraad') : existing.min_stock ?? 0,
@@ -196,8 +303,8 @@ function createApp(db) {
     const f = articleFields(req.body);
     if (db.prepare('SELECT 1 FROM articles WHERE article_number = ?').get(f.article_number)) throw inv.bad('Artikelnummer bestaat al');
     const id = db.tx(() => {
-      const nid = Number(db.prepare(`INSERT INTO articles (article_number, name, force_element, description, unit, min_stock, serial_tracked)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(f.article_number, f.name, f.force_element, f.description, f.unit, f.min_stock, f.serial_tracked).lastInsertRowid);
+      const nid = Number(db.prepare(`INSERT INTO articles (article_number, name, description, unit, min_stock, serial_tracked)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked).lastInsertRowid);
       db.assignCode('articles', nid);
       return nid;
     });
@@ -217,8 +324,8 @@ function createApp(db) {
         ? 'Er ligt nog bulkvoorraad van dit artikel; geef die eerst uit of tel naar 0 voordat je serienummers aanzet'
         : 'Dit artikel heeft al serienummers; je kunt het niet terugzetten naar bulk');
     }
-    db.prepare(`UPDATE articles SET article_number = ?, name = ?, force_element = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
-      .run(f.article_number, f.name, f.force_element, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+    db.prepare(`UPDATE articles SET article_number = ?, name = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
+      .run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
     res.json({ ok: true });
   });
 
@@ -234,7 +341,8 @@ function createApp(db) {
     const s = inv.getSerial(db, req.params.id);
     const paths = inv.locationPaths(db);
     s.location = paths.get(s.location_id) || '';
-    s.article = db.prepare('SELECT id, code, article_number, name, force_element FROM articles WHERE id = ?').get(s.article_id);
+    s.fe = inv.feName(db, s.fe_id);
+    s.article = db.prepare('SELECT id, code, article_number, name FROM articles WHERE id = ?').get(s.article_id);
     res.json(s);
   });
 
@@ -251,7 +359,7 @@ function createApp(db) {
   });
 
   r.post('/serials/:id/writeoff', beheerder, (req, res) => {
-    res.json(inv.writeOffSerial(db, { serialItemId: Number(req.params.id), note: str(req.body.note), userId: req.user.id }));
+    res.json(inv.writeOffSerial(db, { serialItemId: Number(req.params.id), note: str(req.body.note), userId: req.user.id, allowed: req.allowedFes }));
   });
 
   // ------------------------------------------------------------ locaties
@@ -275,13 +383,20 @@ function createApp(db) {
       .sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
     const ids = recursive ? inv.descendantIds(db, l.id) : [l.id];
     const ph = ids.map(() => '?').join(',');
-    l.bulk = db.prepare(`SELECT st.location_id, st.quantity, a.id AS article_id, a.article_number, a.name, a.force_element, a.unit
+    const fen = feNames();
+    l.bulk = db.prepare(`SELECT st.location_id, st.fe_id, st.quantity, a.id AS article_id, a.article_number, a.name, a.unit
       FROM stock st JOIN articles a ON a.id = st.article_id WHERE st.location_id IN (${ph}) ORDER BY a.article_number`).all(...ids)
-      .map((x) => ({ ...x, location: paths.get(x.location_id) }));
-    l.serials = db.prepare(`SELECT s.id, s.code, s.serial_number, s.location_id, a.id AS article_id, a.article_number, a.name, a.force_element
+      .map((x) => ({ ...x, location: paths.get(x.location_id), fe: fen.get(x.fe_id) || '' }));
+    l.serials = db.prepare(`SELECT s.id, s.code, s.serial_number, s.location_id, s.fe_id, a.id AS article_id, a.article_number, a.name
       FROM serial_items s JOIN articles a ON a.id = s.article_id
       WHERE s.location_id IN (${ph}) AND s.status = 'op_voorraad' ORDER BY a.article_number, s.serial_number`).all(...ids)
-      .map((x) => ({ ...x, location: paths.get(x.location_id) }));
+      .map((x) => ({ ...x, location: paths.get(x.location_id), fe: fen.get(x.fe_id) || '' }));
+    // Samenvatting per force element
+    const per = new Map();
+    for (const x of l.bulk) per.set(x.fe_id, (per.get(x.fe_id) || 0) + x.quantity);
+    for (const x of l.serials) per.set(x.fe_id, (per.get(x.fe_id) || 0) + 1);
+    l.perFe = [...per].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }))
+      .sort((x, y) => (x.fe || '~').localeCompare(y.fe || '~', 'nl', { numeric: true }));
     return l;
   }
 
@@ -389,12 +504,15 @@ function createApp(db) {
     locationId: idOrNull(req.body.locationId),
     fromLocationId: idOrNull(req.body.fromLocationId),
     toLocationId: idOrNull(req.body.toLocationId),
+    feId: req.body.feId,
+    toFeId: req.body.toFeId,
     quantity: req.body.quantity,
     countedQuantity: req.body.countedQuantity,
     serials: Array.isArray(req.body.serials) ? req.body.serials : excel.splitSerials(req.body.serials),
     issuedTo: str(req.body.issuedTo, 120),
     note: str(req.body.note, 500),
     userId: req.user.id,
+    allowed: req.allowedFes,
   });
   r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
   r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
@@ -402,7 +520,7 @@ function createApp(db) {
   r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
 
   // ------------------------------------------------------------ historie
-  function movementsQuery({ article, location, type, user, limit = 100, offset = 0 }) {
+  function movementsQuery({ article, location, type, user, fe, limit = 100, offset = 0 }) {
     const where = [];
     const params = [];
     if (article) { where.push('m.article_id = ?'); params.push(Number(article)); }
@@ -414,8 +532,11 @@ function createApp(db) {
     }
     if (type) { where.push('m.type = ?'); params.push(String(type)); }
     if (user) { where.push('m.user_id = ?'); params.push(Number(user)); }
-    return db.prepare(`SELECT m.*, a.article_number, a.name AS article_name, s.serial_number, u.username
+    if (fe !== undefined && fe !== '') { where.push('(m.fe_id = ? OR m.to_fe_id = ?)'); params.push(Number(fe), Number(fe)); }
+    return db.prepare(`SELECT m.*, a.article_number, a.name AS article_name, s.serial_number, u.username,
+        COALESCE(f1.name, '') AS fe, f2.name AS to_fe
       FROM movements m LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN serial_items s ON s.id = m.serial_item_id
+      LEFT JOIN force_elements f1 ON f1.id = m.fe_id LEFT JOIN force_elements f2 ON f2.id = m.to_fe_id
       LEFT JOIN users u ON u.id = m.user_id ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY m.id DESC LIMIT ? OFFSET ?`).all(...params, Math.min(500, Number(limit) || 100), Math.max(0, Number(offset) || 0));
   }
@@ -485,13 +606,14 @@ function createApp(db) {
     if (type === 'articles') {
       let rows;
       if (req.query.all === '1') {
-        rows = req.query.fe
-          ? db.prepare('SELECT * FROM articles WHERE force_element = ? ORDER BY article_number').all(String(req.query.fe))
+        rows = req.query.fe !== undefined && req.query.fe !== ''
+          ? db.prepare(`SELECT * FROM articles a WHERE EXISTS (SELECT 1 FROM stock st WHERE st.article_id = a.id AND st.fe_id = ?)
+              OR EXISTS (SELECT 1 FROM serial_items s WHERE s.article_id = a.id AND s.fe_id = ? AND s.status = 'op_voorraad') ORDER BY article_number`).all(Number(req.query.fe), Number(req.query.fe))
           : db.prepare('SELECT * FROM articles ORDER BY article_number').all();
       } else {
         rows = idList.length ? db.prepare(`SELECT * FROM articles WHERE id IN (${ph()}) ORDER BY article_number`).all(...idList) : [];
       }
-      items = rows.map((a) => ({ code: a.code, title: a.article_number, subtitle: a.name, extra: a.force_element }));
+      items = rows.map((a) => ({ code: a.code, title: a.article_number, subtitle: a.name, extra: a.unit && a.unit !== 'st' ? a.unit : '' }));
     } else if (type === 'locations') {
       let ids = idList;
       if (req.query.tree) ids = inv.descendantIds(db, Number(req.query.tree));
@@ -509,13 +631,14 @@ function createApp(db) {
         rows = db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.article_id = ? AND s.status != 'afgeschreven' ORDER BY s.serial_number").all(Number(req.query.article));
       } else if (req.query.all === '1') {
         // Alle serienummers (eventueel van één force element), niet de afgeschreven.
-        rows = req.query.fe
-          ? db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' AND a.force_element = ? ORDER BY a.article_number, s.serial_number").all(String(req.query.fe))
+        rows = req.query.fe !== undefined && req.query.fe !== ''
+          ? db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' AND s.fe_id = ? ORDER BY a.article_number, s.serial_number").all(Number(req.query.fe))
           : db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' ORDER BY a.article_number, s.serial_number").all();
       } else {
         rows = idList.length ? db.prepare(`SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.id IN (${ph()}) ORDER BY a.article_number, s.serial_number`).all(...idList) : [];
       }
-      items = rows.map((s) => ({ code: s.code, title: `SN ${s.serial_number}`, subtitle: s.name, extra: s.article_number }));
+      const fen = feNames();
+      items = rows.map((s) => ({ code: s.code, title: `SN ${s.serial_number}`, subtitle: s.name, extra: [s.article_number, fen.get(s.fe_id)].filter(Boolean).join(' · ') }));
     } else {
       throw inv.bad('Onbekend labeltype');
     }

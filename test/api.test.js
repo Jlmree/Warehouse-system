@@ -97,12 +97,19 @@ test('volledige flow', async (t) => {
   assert.strictEqual((await call('GET', `/api/scan/${locCode.toLowerCase()}`)).data.type, 'location');
   assert.strictEqual((await call('GET', '/api/scan/BESTAATNIET')).status, 404);
 
-  // Mutaties bulk
-  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: kabel.id, fromLocationId: inbox, toLocationId: planks[1], quantity: 2 })).status, 200);
-  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: kabel.id, fromLocationId: inbox, toLocationId: planks[1], quantity: 5 })).status, 400);
-  assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: kabel.id, locationId: kast, quantity: 10 })).status, 200);
-  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: kabel.id, fromLocationId: kast, quantity: 4, issuedTo: 'Peloton 1' })).status, 200);
-  const cnt = (await call('POST', '/api/actions/count', { articleId: kabel.id, locationId: kast, countedQuantity: 5 })).data;
+  // Force elements uit de import
+  const feList = (await call('GET', '/api/force-elements')).data.rows;
+  assert.deepStrictEqual(feList.map((f) => f.name), ['FE Alpha', 'FE Bravo']);
+  const alpha = feList[0].id;
+  assert.strictEqual(sc.article.stock[0].fe_id, alpha);
+
+  // Mutaties bulk (binnen force element Alpha)
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: kabel.id, fromLocationId: inbox, toLocationId: planks[1], quantity: 2 })).status, 400, 'zonder force element ligt er niets');
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: kabel.id, fromLocationId: inbox, feId: alpha, toLocationId: planks[1], quantity: 2 })).status, 200);
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: kabel.id, fromLocationId: inbox, feId: alpha, toLocationId: planks[1], quantity: 5 })).status, 400);
+  assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: kabel.id, locationId: kast, feId: alpha, quantity: 10 })).status, 200);
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: kabel.id, fromLocationId: kast, feId: alpha, quantity: 4, issuedTo: 'Peloton 1' })).status, 200);
+  const cnt = (await call('POST', '/api/actions/count', { articleId: kabel.id, locationId: kast, feId: alpha, countedQuantity: 5 })).data;
   assert.deepStrictEqual(cnt, { previous: 6, counted: 5, difference: -1 });
   let det = (await call('GET', `/api/articles/${kabel.id}`)).data;
   assert.strictEqual(det.total, 1 + 2 + 5);
@@ -127,7 +134,8 @@ test('volledige flow', async (t) => {
   // Zoeken
   assert.strictEqual((await call('GET', '/api/articles?q=radio')).data.total, 1);
   assert.strictEqual((await call('GET', '/api/articles?q=SN9')).data.total, 1);
-  assert.strictEqual((await call('GET', '/api/articles?fe=FE%20Alpha')).data.total, 1);
+  assert.strictEqual((await call('GET', `/api/articles?fe=${alpha}`)).data.total, 1);
+  assert.strictEqual((await call('GET', '/api/articles?q=bravo')).data.total, 1, 'zoeken op force element');
   assert.strictEqual((await call('GET', '/api/articles?low=1')).data.total, 1);
   assert.strictEqual((await call('GET', '/api/articles?q=%25')).data.total, 0);
 
@@ -152,7 +160,7 @@ test('volledige flow', async (t) => {
   assert.strictEqual(ex.status, 200);
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(Buffer.from(await ex.arrayBuffer()));
-  assert.deepStrictEqual(wb.worksheets.map((w) => w.name), ['Artikelen', 'Voorraad per locatie', 'Serienummers', 'Locaties', 'Historie']);
+  assert.deepStrictEqual(wb.worksheets.map((w) => w.name), ['Artikelen', 'Voorraad per locatie', 'Per force element', 'Serienummers', 'Locaties', 'Historie']);
   const tpl = await call('GET', '/api/import/template', undefined, { raw: true });
   const tplPrev = (await call('POST', '/api/import', Buffer.from(await tpl.arrayBuffer()))).data;
   assert.strictEqual(tplPrev.stats.articlesCreated, 2);
@@ -202,4 +210,124 @@ test('artikelnummers van 11 cijfers', async (t) => {
   assert.strictEqual((await call('GET', '/api/scan/10.000.123.456')).data.type, 'article');
   // Zoeken op het laatste stuk van het nummer
   assert.strictEqual((await call('GET', '/api/articles?q=123456')).data.total, 2);
+});
+
+test('force elements: identieke groepen, rechten en vergelijken', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const st = (await call('POST', '/api/locations', { name: 'Stelling A', type: 'stelling' })).data.id;
+  await call('POST', '/api/locations/bulk', { parent_id: st, prefix: 'Plank', from: 1, to: 3, type: 'plank' });
+
+  // Drie identieke groepen in één Excel, ook een gedeelde plank
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Blad1');
+  ws.addRow(['Artikelnummer', 'Benaming', 'Force element', 'Serienummer', 'Aantal', 'Locatie']);
+  for (const [fe, plank] of [['FE 1', 'Plank 1'], ['FE 2', 'Plank 2'], ['FE 3', 'Plank 3']]) {
+    ws.addRow(['10000000001', 'Spanband', fe, '', fe === 'FE 3' ? 4 : 6, `Stelling A / ${plank}`]);
+    ws.addRow(['10000000001', 'Spanband', fe, '', 2, 'Stelling A / Plank 1']); // gedeelde plank
+    ws.addRow(['20000000001', 'Portofoon', fe, `PF-${fe.slice(-1)}1, PF-${fe.slice(-1)}2`, '', `Stelling A / ${plank}`]);
+  }
+  const imp = (await call('POST', '/api/import?commit=1', Buffer.from(await wb.xlsx.writeBuffer()))).data;
+  assert.strictEqual(imp.stats.articlesCreated, 2, 'één artikel per nummer, niet samengevoegd per groep');
+  assert.strictEqual(imp.stats.feCreated, 3);
+  assert.deepStrictEqual(imp.stats.perFe.map((x) => [x.name, x.units]), [['FE 1', 10], ['FE 2', 10], ['FE 3', 8]]);
+  const fes = (await call('GET', '/api/force-elements')).data.rows;
+  const [f1, f2, f3] = fes.map((f) => f.id);
+  assert.deepStrictEqual(fes.map((f) => [f.name, f.articles, f.units]), [['FE 1', 2, 10], ['FE 2', 2, 10], ['FE 3', 2, 8]]);
+
+  const arts = (await call('GET', '/api/articles')).data.rows;
+  const band = arts.find((a) => a.article_number === '10000000001');
+  const radio = arts.find((a) => a.article_number === '20000000001');
+  assert.strictEqual(band.total, 22);
+  assert.strictEqual(band.fes, 'FE 1, FE 2, FE 3');
+  let d = (await call('GET', `/api/articles/${band.id}`)).data;
+  assert.deepStrictEqual(d.perFe.map((x) => [x.fe, x.quantity]), [['FE 1', 8], ['FE 2', 8], ['FE 3', 6]]);
+  const p1 = d.stock.find((x) => x.fe_id === f1 && x.location.endsWith('Plank 1')).location_id;
+  assert.strictEqual(d.stock.filter((x) => x.location_id === p1).length, 3, 'gedeelde plank: drie aparte regels');
+  assert.strictEqual((await call('GET', `/api/articles?fe=${f2}`)).data.rows.find((a) => a.id === band.id).fe_total, 8);
+
+  // Plank 1 toont per force element
+  const loc = (await call('GET', `/api/locations/${p1}`)).data;
+  assert.deepStrictEqual(loc.perFe.map((x) => [x.fe, x.quantity]), [['FE 1', 10], ['FE 2', 2], ['FE 3', 2]]);
+
+  // Vergelijken: FE 3 mist 2 spanbanden
+  let cmp = (await call('GET', '/api/force-elements/compare')).data;
+  assert.strictEqual(cmp.differences, 1);
+  assert.deepStrictEqual(cmp.rows.find((x) => x.id === band.id).q, { [f1]: 8, [f2]: 8, [f3]: 6 });
+
+  // Overdracht tussen force elements op dezelfde plank
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: band.id, fromLocationId: p1, feId: f1, toLocationId: p1, toFeId: f3, quantity: 2 })).status, 200);
+  cmp = (await call('GET', '/api/force-elements/compare')).data;
+  assert.deepStrictEqual(cmp.rows.find((x) => x.id === band.id).q, { [f1]: 6, [f2]: 8, [f3]: 8 });
+  const hist = (await call('GET', `/api/movements?article=${band.id}&fe=${f3}`)).data;
+  assert.ok(hist.some((h) => h.type === 'verplaatsing' && h.fe === 'FE 1' && h.to_fe === 'FE 3'));
+
+  // Serienummer van FE 2 overdragen aan FE 1
+  d = (await call('GET', `/api/articles/${radio.id}`)).data;
+  const sn = d.serials.find((x) => x.serial_number === 'PF-21');
+  assert.strictEqual(sn.fe, 'FE 2');
+  assert.strictEqual((await call('POST', '/api/actions/move', { serialItemId: sn.id, toLocationId: sn.location_id, toFeId: f1 })).status, 200);
+  assert.strictEqual((await call('GET', `/api/serials/${sn.id}`)).data.fe, 'FE 1');
+
+  // Gebruiker die alleen FE 2 mag bijwerken
+  await call('POST', '/api/users', { username: 'piet', password: 'wachtwoord1', role: 'gebruiker', feIds: [f2] });
+  assert.deepStrictEqual((await call('GET', '/api/users')).data.find((u) => u.username === 'piet').fes, [f2]);
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'piet', password: 'wachtwoord1' });
+  assert.deepStrictEqual((await call('GET', '/api/me')).data.fes, [f2]);
+  assert.strictEqual((await call('GET', `/api/articles/${band.id}`)).status, 200, 'bekijken mag altijd');
+  assert.strictEqual((await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f2, countedQuantity: 1 })).status, 200);
+  const no = await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f1, countedQuantity: 1 });
+  assert.strictEqual(no.status, 403);
+  assert.ok(no.data.error.includes('FE 1'));
+  assert.strictEqual((await call('POST', '/api/actions/move', { articleId: band.id, fromLocationId: p1, feId: f2, toLocationId: p1, toFeId: f1, quantity: 1 })).status, 403, 'niet naar een ander force element');
+  assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: band.id, locationId: p1, quantity: 1 })).status, 403, 'niet zonder force element');
+  const sn3 = (await call('GET', `/api/articles/${radio.id}`)).data.serials.find((x) => x.serial_number === 'PF-31');
+  assert.strictEqual((await call('POST', '/api/actions/issue', { serialItemId: sn3.id, issuedTo: 'x' })).status, 403);
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'jelmer', password: 'geheim123' });
+
+  // Force element beheren
+  assert.strictEqual((await call('DELETE', `/api/force-elements/${f3}`)).status, 400, 'heeft nog voorraad');
+  const f4 = (await call('POST', '/api/force-elements', { name: 'FE 4' })).data.id;
+  assert.strictEqual((await call('POST', '/api/force-elements', { name: 'fe 4' })).status, 400);
+  assert.strictEqual((await call('PUT', `/api/force-elements/${f4}`, { name: 'FE Reserve' })).status, 200);
+  assert.strictEqual((await call('DELETE', `/api/force-elements/${f4}`)).status, 200);
+
+  // Labels per force element en export met vergelijking
+  assert.strictEqual((await call('GET', `/api/labels?type=articles&all=1&fe=${f1}`, undefined, { raw: true })).status, 200);
+  assert.strictEqual((await call('GET', `/api/labels?type=serials&all=1&fe=${f3}`, undefined, { raw: true })).status, 200);
+  const ex = await call('GET', '/api/export', undefined, { raw: true });
+  const xb = new ExcelJS.Workbook(); await xb.xlsx.load(Buffer.from(await ex.arrayBuffer()));
+  const sheet = xb.getWorksheet('Per force element');
+  assert.deepStrictEqual(sheet.getRow(1).values.slice(1), ['Artikelnummer', 'Benaming', 'FE 1', 'FE 2', 'FE 3', 'Totaal']);
+  assert.deepStrictEqual(sheet.getRow(2).values.slice(1), ['10000000001', 'Spanband', 6, 1 + 6, 8, 21]);
+});
+
+test('oude database: force element van het artikel gaat naar de voorraad', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wms-mig-')), 'old.db');
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE locations (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'overig', parent_id INTEGER, notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE articles (id INTEGER PRIMARY KEY, code TEXT UNIQUE, article_number TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, force_element TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT 'st', min_stock INTEGER NOT NULL DEFAULT 0, serial_tracked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE stock (article_id INTEGER NOT NULL, location_id INTEGER NOT NULL, quantity INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (article_id, location_id));
+    CREATE TABLE serial_items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, article_id INTEGER NOT NULL, serial_number TEXT NOT NULL, location_id INTEGER, status TEXT NOT NULL DEFAULT 'op_voorraad', issued_to TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (article_id, serial_number));
+    CREATE TABLE movements (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')), user_id INTEGER, type TEXT NOT NULL, article_id INTEGER, serial_item_id INTEGER, from_location_id INTEGER, to_location_id INTEGER, quantity INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+    INSERT INTO locations (id, name) VALUES (1, 'Kast 1');
+    INSERT INTO articles (id, article_number, name, force_element) VALUES (1, 'A', 'Kabel', 'FE Alpha'), (2, 'B', 'Radio', 'FE Bravo'), (3, 'C', 'Los', '');
+    INSERT INTO stock VALUES (1, 1, 5), (3, 1, 2);
+    INSERT INTO serial_items (article_id, serial_number, location_id) VALUES (2, 'SN1', 1);
+    INSERT INTO movements (type, article_id, quantity) VALUES ('ontvangst', 1, 5);`);
+  old.close();
+  const db = require('../src/db').open(file);
+  const fes = db.prepare('SELECT id, name FROM force_elements ORDER BY name').all();
+  assert.deepStrictEqual(fes.map((f) => f.name), ['FE Alpha', 'FE Bravo']);
+  assert.deepStrictEqual(db.prepare('SELECT article_id, fe_id, quantity FROM stock ORDER BY article_id').all().map((r) => ({ ...r })),
+    [{ article_id: 1, fe_id: fes[0].id, quantity: 5 }, { article_id: 3, fe_id: 0, quantity: 2 }]);
+  assert.strictEqual(db.prepare('SELECT fe_id FROM serial_items').get().fe_id, fes[1].id);
+  assert.strictEqual(db.prepare('SELECT fe_id FROM movements').get().fe_id, fes[0].id);
+  db.close();
+  require('../src/db').open(file).close(); // tweede keer openen: niets meer te migreren
 });

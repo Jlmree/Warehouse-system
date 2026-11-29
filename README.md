@@ -4,12 +4,13 @@ Zelf-gehoste webapp voor magazijnbeheer. Hij houdt bij **hoeveel** er van elk ar
 
 ## Wat zit erin
 
-- **Artikelen**: artikelnummer, benaming, force element (groep), eenheid en minimumvoorraad. Een artikel is óf bulkvoorraad (aantallen per locatie) óf wordt **per serienummer** gevolgd.
+- **Artikelen**: artikelnummer, benaming, eenheid en minimumvoorraad. Een artikel is óf bulkvoorraad (aantallen per locatie) óf wordt **per serienummer** gevolgd.
+- **Force elements**: een set materiaal die bij elkaar hoort. Hetzelfde artikel kan in meerdere force elements liggen (bijvoorbeeld drie identieke groepen in één loods); de voorraad en elk serienummer horen bij één force element. Je ziet per artikel en per plank welk force element het is, kunt materiaal *overdragen* aan een ander force element, en kunt groepen naast elkaar **vergelijken** om te zien wat er ergens mist.
 - **Locaties als boomstructuur**: bijvoorbeeld `Stelling A › Plank 3 › Palletbox 2` of `Kast 1 › Plank 2`. In één keer maak je *Plank 1 t/m 6* aan.
 - **Scannen**: scan een artikel en kies daarna **Ontvangen**, **Verplaatsen**, **Uitgeven** of **Tellen**. De app vraagt dan om de locatie te scannen. Scan je eerst een locatie, dan zie je wat daar ligt.
 - **Historie**: elke mutatie wordt bewaard, met wie, wanneer, van waar naar waar en hoeveel.
 - **Minimumvoorraad**: op het overzicht zie je welke artikelen onder het minimum zitten.
-- **Excel-import** met een voorbeeld vooraf, en **Excel-export** van voorraad, serienummers, locaties en historie.
+- **Excel-import** met een voorbeeld vooraf, en **Excel-export** van voorraad, een overzicht per force element, serienummers, locaties en historie.
 - **QR-labels als PDF**: kleine stickers op A4-vellen (65, 40, 24 of 84 per vel) of één label per pagina voor een labelprinter. Al gebruikte stickers op een vel kun je overslaan.
 - **Gebruikers met rollen**: admin, beheerder, gebruiker (scannen/muteren) en lezer (alleen kijken).
 - **Dagelijkse back-up** van de database, en een back-up die je kunt downloaden.
@@ -53,7 +54,7 @@ Werkt https niet? Dan kun je op de scanpagina nog steeds de knop **Foto** gebrui
    |---|---|---|
    | Artikelnummer | ja | Dubbele nummers worden samengevoegd. Als getal of als tekst, ook met spaties of punten. Nummers die niet 11 cijfers zijn of niet met 1000/2000 beginnen, krijgen een waarschuwing (zie `ARTICLE_NUMBER_PATTERN`) |
    | Benaming | | |
-   | Force element | | De groep waar het artikel bij hoort |
+   | Force element | | Bij welke groep de voorraad of het serienummer van deze rij hoort. Hetzelfde artikel mag op meerdere rijen met een ander force element staan. Nieuwe force elements worden aangemaakt |
    | Serienummer | | Eén per rij, of meerdere gescheiden door `,` of `;`. Het artikel wordt dan per stuk gevolgd |
    | Aantal | | Alleen voor bulk. Zonder deze kolom telt elke rij als 1 |
    | Locatie | | Pad zoals `Stelling A / Plank 3`. Ontbrekende locaties worden aangemaakt. Leeg = *Nog in te delen* |
@@ -77,6 +78,8 @@ Werkt https niet? Dan kun je op de scanpagina nog steeds de knop **Foto** gebrui
 | gebruiker | + ontvangen, verplaatsen, uitgeven, tellen |
 | beheerder | + artikelen en locaties beheren, Excel-import, serienummers afschrijven |
 | admin | + gebruikers beheren, artikelen verwijderen, database-back-up |
+
+Per gebruiker kun je bovendien aanvinken **in welke force elements** iemand mag ontvangen, verplaatsen, uitgeven en tellen. Niets aangevinkt betekent: alle force elements. Bekijken mag altijd alles; de server weigert mutaties buiten de eigen force elements.
 
 ## Back-ups
 
