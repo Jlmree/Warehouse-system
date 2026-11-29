@@ -456,6 +456,7 @@ function receiveDialog(item, outId) {
   const pick = locationSelect((l) => { target = l; chosen.textContent = `Naar: ${l.path}`; }, { exclude: outId });
   const ok = async () => {
     if (!target) { toast('Kies eerst een plek', 'err'); return; }
+    if (qty && (+qty.value < 1 || +qty.value > item.quantity)) { toast(`Kies 1 tot en met ${item.quantity}`, 'err'); return; }
     try {
       if (item.serial_number) await POST('/actions/move', { serialItemId: item.id, toLocationId: target.id, note: note.value });
       else await POST('/actions/move', { articleId: item.article_id, fromLocationId: outId, feId: item.fe_id, toLocationId: target.id, quantity: +qty.value, note: note.value });
@@ -474,6 +475,7 @@ function rejectDialog(item) {
   const qty = item.serial_number ? null : h('input', { type: 'number', min: 1, max: item.quantity, value: item.quantity, inputmode: 'numeric' });
   const note = h('input', { maxlength: 500, placeholder: 'Optioneel, bijv. niet besteld' });
   const ok = async () => {
+    if (qty && (+qty.value < 1 || +qty.value > item.quantity)) { toast(`Kies 1 tot en met ${item.quantity}`, 'err'); return; }
     try {
       const body = item.serial_number ? { serialItemId: item.id, note: note.value } : { articleId: item.article_id, feId: item.fe_id, quantity: +qty.value, note: note.value };
       await POST('/actions/reject', body);
@@ -633,6 +635,7 @@ route(/^#\/scan$/, async () => {
 
   function draw() {
     put(panel);
+    flow.qtyCheck = null; flow.okBtn = null;
     if (flow.stage === 'start') {
       panel.append(h('p', { class: 'hint' }, expectText()));
       if (DEMO) panel.append(h('div', { class: 'notice small' }, 'In deze demo werkt de live camera niet. Tik op "Foto" om een QR-label te fotograferen, of typ een code, bijvoorbeeld A00001 (artikel), L00002 (locatie) of P00001 (ontvanger).'));
@@ -838,12 +841,23 @@ route(/^#\/scan$/, async () => {
     const qtyStep = (label, max, initial) => {
       if (!ready) { box.append(stepEl(n++, '', label)); return; }
       const inp = h('input', { type: 'number', inputmode: 'numeric', min: act === 'telling' ? 0 : 1, max, value: flow.qty ?? initial ?? '', style: 'font-size:1.3rem;max-width:160px' });
-      inp.addEventListener('input', () => { flow.qty = inp.value; });
+      // Nooit meer dan er ligt: waarschuwing en Bevestigen uit
+      const warn = h('div', { class: 'notice err', hidden: true, style: 'margin-top:8px' });
+      flow.qtyMax = max;
+      const check = () => {
+        flow.qty = inp.value;
+        const over = max != null && +inp.value > max;
+        warn.hidden = !over;
+        warn.textContent = over ? `Er ${max === 1 ? 'ligt' : 'liggen'} hier maar ${max}. Meer kun je niet ${act === 'uitgifte' ? 'uitgeven' : 'verplaatsen'}.` : '';
+        if (flow.okBtn) flow.okBtn.disabled = over;
+      };
+      inp.addEventListener('input', check);
       const stepBtns = h('div', { class: 'row' }, inp,
-        h('button', { onclick: () => { inp.value = Math.max(act === 'telling' ? 0 : 1, (+inp.value || 0) - 1); flow.qty = inp.value; } }, '−'),
-        h('button', { onclick: () => { inp.value = (+inp.value || 0) + 1; flow.qty = inp.value; } }, '+'),
-        max != null ? h('button', { onclick: () => { inp.value = max; flow.qty = max; } }, `alles (${max})`) : null);
-      box.append(stepEl(n++, 'cur', label, stepBtns));
+        h('button', { onclick: () => { inp.value = Math.max(act === 'telling' ? 0 : 1, (+inp.value || 0) - 1); check(); } }, '−'),
+        h('button', { onclick: () => { inp.value = Math.min(max ?? Infinity, (+inp.value || 0) + 1); check(); } }, '+'),
+        max != null ? h('button', { onclick: () => { inp.value = max; check(); } }, `alles (${max})`) : null);
+      box.append(stepEl(n++, 'cur', label, h('div', stepBtns, warn)));
+      flow.qtyCheck = check;
       flow.qtyInput = inp;
       if (flow.qty == null) flow.qty = inp.value;
     };
@@ -912,7 +926,9 @@ route(/^#\/scan$/, async () => {
     if (ready) {
       box.append(h('div', { style: 'margin-top:10px' }, note));
       const ok = h('button', { class: 'primary big', style: 'width:100%;margin-top:10px', onclick: () => submit(ok) }, 'Bevestigen');
+      flow.okBtn = ok;
       box.append(ok);
+      flow.qtyCheck?.();
     }
     panel.append(box);
     if (ready && flow.qtyInput && act !== 'uitgifte') setTimeout(() => { flow.qtyInput?.select(); }, 30);
@@ -920,6 +936,9 @@ route(/^#\/scan$/, async () => {
 
   async function submit(btn) {
     const a = flow.article; const act = flow.action;
+    if ((act === 'uitgifte' || act === 'verplaatsing') && !a.serial_tracked && flow.from && +flow.qty > flow.from.quantity) {
+      toast(`Er liggen hier maar ${flow.from.quantity}`, 'err'); return;
+    }
     btn.disabled = true;
     try {
       const base = { articleId: a.id, note: flow.note || '' };
