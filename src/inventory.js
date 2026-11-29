@@ -179,14 +179,23 @@ function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId,
  * Uitgifte. Bulk: { articleId, fromLocationId, feId, quantity }.
  * Serie: { serialItemId, issuedTo }.
  */
-function issue(db, { articleId, serialItemId, fromLocationId, feId, quantity, issuedTo, note, userId, allowed }) {
+function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quantity, issuedTo, note, userId, allowed }) {
   return db.tx(() => {
-    const to = String(issuedTo || '').trim();
+    // Uitgeven aan een ander force element: het blijft voorraad van dat force element, op de plek "Uitgegeven".
+    const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? 0 : feIdOf(db, toFeId);
+    const to = tfe ? feName(db, tfe) : String(issuedTo || '').trim();
     const fullNote = [to && `Aan: ${to}`, note].filter(Boolean).join(' — ');
+    const out = tfe ? issuedLocation(db) : null;
     if (serialItemId) {
       const s = getSerial(db, serialItemId);
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
       checkFe(db, allowed, s.fe_id);
+      if (tfe) {
+        if (tfe === s.fe_id) throw bad(`Serienummer ${s.serial_number} hoort al bij ${to}`);
+        db.prepare('UPDATE serial_items SET location_id = ?, fe_id = ? WHERE id = ?').run(out, tfe, s.id);
+        logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, toLocationId: out, quantity: 1, feId: s.fe_id, toFeId: tfe, issuedTo: to, note: fullNote });
+        return {};
+      }
       db.prepare("UPDATE serial_items SET status = 'uitgegeven', location_id = NULL, issued_to = ? WHERE id = ?").run(to, s.id);
       logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: 1, feId: s.fe_id, issuedTo: to, note: fullNote });
       return {};
@@ -199,10 +208,22 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, quantity, is
     const qty = int(quantity, 'Aantal', { min: 1 });
     const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op deze locatie liggen er maar ${have}`);
+    if (tfe && tfe === fe) throw bad(`Dit ligt al bij ${to}`);
     setStock(db, a.id, fromLocationId, fe, have - qty);
-    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, quantity: qty, feId: fe, issuedTo: to, note: fullNote });
+    if (tfe) setStock(db, a.id, out, tfe, stockQty(db, a.id, out, tfe) + qty);
+    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, toLocationId: out, quantity: qty, feId: fe, toFeId: tfe || null, issuedTo: to, note: fullNote });
     return {};
   });
+}
+
+/** De plek "Uitgegeven" (bovenste niveau) voor materiaal dat aan een ander force element is uitgegeven. */
+const ISSUED_LOCATION = 'Uitgegeven';
+function issuedLocation(db) {
+  const r = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION);
+  if (r) return r.id;
+  const id = Number(db.prepare("INSERT INTO locations (name, type, notes) VALUES (?, 'overig', ?)").run(ISSUED_LOCATION, 'Materiaal dat aan een ander force element is uitgegeven').lastInsertRowid);
+  db.assignCode('locations', id);
+  return id;
 }
 
 /** Telling: zet het aantal op een locatie (binnen een force element) op de getelde waarde. */
@@ -312,7 +333,7 @@ module.exports = {
   HttpError, bad, notFound, int,
   getArticle, getLocation, getSerial, createSerial, logMovement, stockQty, setStock,
   feName, feIdOf, feByName, checkFe,
-  receive, move, issue, count, writeOffSerial,
+  receive, move, issue, count, writeOffSerial, issuedLocation, ISSUED_LOCATION,
   locationPaths, descendantIds, resolveCode, TOTAL_SQL,
   articleNumberOk, ARTICLE_NUMBER_PATTERN, ARTICLE_NUMBER_HINT,
 };

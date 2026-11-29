@@ -383,3 +383,46 @@ test('ontvangers: kiezen of scannen bij uitgeven', async (t) => {
   const pdf = await call('GET', `/api/labels?type=recipients&ids=${p1}`, undefined, { raw: true });
   assert.strictEqual(pdf.status, 200);
 });
+
+test('uitgeven aan een ander force element: blijft zichtbaar bij dat force element', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const loc = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: loc, feId: a, quantity: 10 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: loc, feId: a, serials: ['R1'] });
+
+  // Force elements staan vanzelf in de lijst met ontvangers, met QR-code
+  const recs = (await call('GET', '/api/recipients')).data.rows;
+  const bravo = recs.find((r) => r.name === 'FE Bravo');
+  assert.strictEqual(bravo.kind, 'force element');
+  assert.strictEqual((await call('GET', `/api/scan/${bravo.code}`)).data.recipient.name, 'FE Bravo');
+
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, feId: a, toFeId: b, quantity: 4 })).status, 200);
+  const r1 = (await call('GET', '/api/scan/R1')).data.serialId;
+  assert.strictEqual((await call('POST', '/api/actions/issue', { serialItemId: r1, toFeId: b })).status, 200);
+  assert.strictEqual((await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: loc, feId: a, toFeId: a, quantity: 1 })).status, 400, 'zelfde force element');
+
+  const art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 6], ['Uitgegeven', 'FE Bravo', 4]]);
+  const sn = (await call('GET', `/api/articles/${radio}`)).data.serials[0];
+  assert.deepStrictEqual([sn.status, sn.location, sn.fe], ['op_voorraad', 'Uitgegeven', 'FE Bravo']);
+
+  const cmp = (await call('GET', `/api/force-elements/compare?ids=${a},${b}`)).data;
+  assert.deepStrictEqual(cmp.rows.find((r) => r.id === lamp).q, { [a]: 6, [b]: 4 });
+
+  const d = (await call('GET', `/api/recipients/${bravo.id}`)).data;
+  assert.deepStrictEqual(d.totals.map((x) => [x.name, x.quantity]), [['Zaklamp', 4]]);
+  assert.deepStrictEqual(d.serials.map((x) => x.serial_number), ['R1']);
+  const mv = (await call('GET', '/api/movements?type=uitgifte')).data;
+  assert.ok(mv.every((m) => m.fe === 'FE Alpha' && m.to_fe === 'FE Bravo' && m.issued_to === 'FE Bravo'));
+
+  // Hernoemen van het force element neemt de ontvanger mee
+  await call('PUT', `/api/force-elements/${b}`, { name: 'FE Bravo-2' });
+  const names = (await call('GET', '/api/recipients')).data.rows.map((r) => r.name);
+  assert.ok(names.includes('FE Bravo-2') && !names.includes('FE Bravo'));
+});

@@ -116,7 +116,7 @@ async function loadRecipients(force) {
   if (!RECIPIENTS || force) RECIPIENTS = (await GET('/recipients')).rows;
   return RECIPIENTS;
 }
-const KIND_ICON = { persoon: '👤', ploeg: '👥', eenheid: '🎖️', overig: '•' };
+const KIND_ICON = { 'force element': '◫', persoon: '👤', ploeg: '👥', eenheid: '🎖️', overig: '•' };
 const feNameOf = (id) => (id ? FES?.find((f) => f.id === Number(id))?.name || `FE #${id}` : '');
 /** Mag de ingelogde gebruiker in dit force element werken? (null = geen beperking) */
 const canFe = (id) => !state.user?.fes || state.user.fes.includes(Number(id));
@@ -645,6 +645,11 @@ route(/^#\/scan$/, async () => {
   /** Voorraadregels (locatie + force element) waarin de gebruiker mag werken. */
   const myStock = (a) => a.stock.filter((s) => canFe(s.fe_id));
   const fromOf = (s) => ({ id: s.location_id, path: s.location, fe_id: s.fe_id, fe: s.fe, quantity: s.quantity });
+  // Force element als ontvanger: dan blijft het voorraad van dat force element (plek "Uitgegeven")
+  const targetFe = () => {
+    const r = (RECIPIENTS || []).find((x) => x.kind === 'force element' && x.name.toLowerCase() === String(flow.issuedTo || '').toLowerCase());
+    return r ? (FES || []).find((f) => f.name.toLowerCase() === r.name.toLowerCase())?.id ?? null : null;
+  };
 
   /** Beste voorstel voor het force element bij ontvangen/tellen. */
   function defaultFe(a, locId) {
@@ -779,7 +784,10 @@ route(/^#\/scan$/, async () => {
     note.addEventListener('input', () => { flow.note = note.value; });
     // Aan wie: QR-code van de ontvanger scannen, kiezen uit de lijst, of zelf typen
     const recipientPicker = () => {
-      const list = (RECIPIENTS || []).filter((r) => r.active);
+      // Niet uitgeven aan het force element waar het vandaan komt
+      const a = flow.article;
+      const srcFe = a.serial_tracked ? (flow.serials.length ? a.serials.find((x) => x.id === flow.serials[0])?.fe : '') : flow.from?.fe;
+      const list = (RECIPIENTS || []).filter((r) => r.active && !(r.kind === 'force element' && srcFe && r.name.toLowerCase() === srcFe.toLowerCase()));
       const known = list.find((r) => r.name.toLowerCase() === String(flow.issuedTo || '').toLowerCase());
       const other = h('input', { placeholder: 'Uitgegeven aan (naam, eenheid, …)', value: known ? '' : flow.issuedTo || '' });
       other.addEventListener('input', () => { flow.issuedTo = other.value; });
@@ -788,7 +796,7 @@ route(/^#\/scan$/, async () => {
       const typing = !known && (flow.recipientOther || flow.issuedTo);
       const sel = h('select', { 'aria-label': 'Ontvanger' },
         h('option', { value: '' }, '— kies een ontvanger —'),
-        groups.map(([k, rs]) => h('optgroup', { label: { persoon: 'Personen', ploeg: 'Ploegen', eenheid: 'Eenheden', overig: 'Overig' }[k] },
+        groups.map(([k, rs]) => h('optgroup', { label: { 'force element': 'Force elements', persoon: 'Personen', ploeg: 'Ploegen', eenheid: 'Eenheden', overig: 'Overig' }[k] },
           rs.map((r) => h('option', { value: r.name, selected: known && known.id === r.id }, `${KIND_ICON[k]} ${r.name}`)))),
         h('option', { value: '__other', selected: !!typing }, '✏️ Iemand anders (typen)…'));
       other.hidden = !typing;
@@ -798,7 +806,8 @@ route(/^#\/scan$/, async () => {
         draw();
         if (flow.recipientOther) setTimeout(() => $('.step input[placeholder^="Uitgegeven aan"]')?.focus(), 30);
       });
-      return h('div', h('div', { class: 'hint' }, 'Scan de QR-code van de ontvanger, of kies hieronder.'), h('div', { class: 'locpick' }, sel, other));
+      return h('div', h('div', { class: 'hint' }, 'Scan de QR-code van de ontvanger, of kies hieronder.'), h('div', { class: 'locpick' }, sel, other),
+        known?.kind === 'force element' ? h('div', { class: 'notice ok small', style: 'margin-top:6px' }, `Blijft in de voorraad van ${known.name}, op de plek "Uitgegeven". Je ziet het terug in de vergelijking.`) : null);
     };
     const serialText = h('textarea', { placeholder: 'Serienummers, één per regel (of scan ze achter elkaar)' }, flow.serialText || '');
     serialText.addEventListener('input', () => { flow.serialText = serialText.value; });
@@ -850,8 +859,9 @@ route(/^#\/scan$/, async () => {
         if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/move', { ...base, serialItemId: sid, toLocationId: flow.to.id, toFeId: flow.toFe });
         else await POST('/actions/move', { ...base, fromLocationId: flow.from.id, feId: flow.from.fe_id, toLocationId: flow.to.id, toFeId: flow.toFe, quantity: +flow.qty });
       } else if (act === 'uitgifte') {
-        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/issue', { ...base, serialItemId: sid, issuedTo: flow.issuedTo || '' });
-        else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, feId: flow.from.fe_id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
+        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/issue', { ...base, serialItemId: sid, issuedTo: flow.issuedTo || '', toFeId: targetFe() });
+        else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, feId: flow.from.fe_id, quantity: +flow.qty, issuedTo: flow.issuedTo || '', toFeId: targetFe() });
+        if (targetFe()) await loadLocations(true);
       } else if (act === 'telling') {
         const r = await POST('/actions/count', { ...base, locationId: flow.to.id, feId: flow.fe, countedQuantity: +flow.qty });
         flow.countMsg = r.difference === 0 ? 'Telling klopt' : `Telling opgeslagen, verschil ${r.difference > 0 ? '+' : ''}${r.difference}`;

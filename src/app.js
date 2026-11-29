@@ -163,6 +163,7 @@ function createApp(db) {
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ?').get(name)) throw inv.bad('Dit force element bestaat al');
     const id = Number(db.prepare('INSERT INTO force_elements (name, notes) VALUES (?, ?)').run(name, str(req.body.notes, 1000)).lastInsertRowid);
+    ensureFeRecipients();
     res.json({ id });
   });
 
@@ -173,7 +174,16 @@ function createApp(db) {
     const name = req.body.name != null ? str(req.body.name, 100) : f.name;
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ? AND id != ?').get(name, id)) throw inv.bad('Dit force element bestaat al');
-    db.prepare('UPDATE force_elements SET name = ?, notes = ? WHERE id = ?').run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, id);
+    db.tx(() => {
+      db.prepare('UPDATE force_elements SET name = ?, notes = ? WHERE id = ?').run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, id);
+      if (name !== f.name && !db.prepare('SELECT 1 FROM recipients WHERE name = ? AND name != ?').get(name, f.name)) {
+        // De ontvanger met dezelfde naam gaat mee, met uitgegeven spullen en historie
+        db.prepare("UPDATE recipients SET name = ? WHERE name = ? AND kind = 'force element'").run(name, f.name);
+        db.prepare("UPDATE serial_items SET issued_to = ? WHERE status = 'uitgegeven' AND issued_to = ? COLLATE NOCASE").run(name, f.name);
+        db.prepare('UPDATE movements SET issued_to = ? WHERE issued_to = ? COLLATE NOCASE').run(name, f.name);
+      }
+    });
+    ensureFeRecipients();
     res.json({ ok: true });
   });
 
@@ -188,7 +198,18 @@ function createApp(db) {
   });
 
   // ------------------------------------------------------------ ontvangers (aan wie wordt uitgegeven)
-  const KINDS = ['persoon', 'ploeg', 'eenheid', 'overig'];
+  const KINDS = ['force element', 'persoon', 'ploeg', 'eenheid', 'overig'];
+  /** Elk force element is ook een ontvanger (met eigen QR-code), want uitgeven gaat vaak naar een ander force element. */
+  const ensureFeRecipients = () => {
+    const missing = db.prepare("SELECT name FROM force_elements f WHERE NOT EXISTS (SELECT 1 FROM recipients r WHERE r.name = f.name)").all();
+    if (!missing.length) return;
+    db.tx(() => {
+      for (const f of missing) {
+        const nid = Number(db.prepare("INSERT INTO recipients (name, kind) VALUES (?, 'force element')").run(f.name).lastInsertRowid);
+        db.assignCode('recipients', nid);
+      }
+    });
+  };
   const recipientOf = (id) => {
     const p = db.prepare('SELECT * FROM recipients WHERE id = ?').get(Number(id));
     if (!p) throw inv.notFound('Ontvanger niet gevonden');
@@ -200,12 +221,25 @@ function createApp(db) {
     p.serials = db.prepare(`SELECT s.id, s.serial_number, s.fe_id, a.id AS article_id, a.article_number, a.name FROM serial_items s
       JOIN articles a ON a.id = s.article_id WHERE s.status = 'uitgegeven' AND s.issued_to = ? COLLATE NOCASE ORDER BY a.article_number, s.serial_number`).all(p.name)
       .map((x) => ({ ...x, fe: fen.get(x.fe_id) || '' }));
+    const fe = p.kind === 'force element' ? db.prepare('SELECT id FROM force_elements WHERE name = ?').get(p.name) : null;
+    if (fe) {
+      // Force element: wat er aan dit force element is uitgegeven en nog op "Uitgegeven" ligt
+      const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(inv.ISSUED_LOCATION);
+      p.fe_id = fe.id;
+      p.serials = out ? db.prepare(`SELECT s.id, s.serial_number, s.fe_id, a.id AS article_id, a.article_number, a.name FROM serial_items s
+        JOIN articles a ON a.id = s.article_id WHERE s.status = 'op_voorraad' AND s.location_id = ? AND s.fe_id = ? ORDER BY a.article_number, s.serial_number`).all(out.id, fe.id)
+        .map((x) => ({ ...x, fe: p.name })) : [];
+      p.totals = out ? db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit, st.quantity, (SELECT MAX(created_at) FROM movements m WHERE m.article_id = a.id AND m.type = 'uitgifte' AND m.to_fe_id = ?) AS last
+        FROM stock st JOIN articles a ON a.id = st.article_id WHERE st.location_id = ? AND st.fe_id = ? AND st.quantity > 0 ORDER BY a.article_number`).all(fe.id, out.id, fe.id) : [];
+      return p;
+    }
     p.totals = db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit, SUM(m.quantity) AS quantity, MAX(m.created_at) AS last FROM movements m
       JOIN articles a ON a.id = m.article_id WHERE m.type = 'uitgifte' AND m.issued_to = ? COLLATE NOCASE AND m.serial_item_id IS NULL
       GROUP BY a.id ORDER BY last DESC`).all(p.name);
     return p;
   };
   r.get('/recipients', lezer, (_req, res) => {
+    ensureFeRecipients();
     const rows = db.prepare(`SELECT p.*,
       (SELECT COUNT(*) FROM serial_items s WHERE s.status = 'uitgegeven' AND s.issued_to = p.name COLLATE NOCASE) AS serials_out,
       (SELECT COUNT(*) FROM movements m WHERE m.type = 'uitgifte' AND m.issued_to = p.name COLLATE NOCASE) AS issues

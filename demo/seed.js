@@ -31,6 +31,11 @@ async function seed(fetchFn) {
   await addLoc('Kast 2', 'kast');
   await addRange('Kast 2', 'Plank', 2, 'plank');
 
+  // Ontvangers: aan wie wordt uitgegeven (met eigen QR-code P00001 t/m P00006; force elements krijgen daarna P00007 t/m P00009)
+  for (const [name, kind] of [['Ploeg 1', 'ploeg'], ['Ploeg 2', 'ploeg'], ['Ploeg 3', 'ploeg'], ['J. de Vries', 'persoon'], ['P. Jansen', 'persoon'], ['Werkplaats', 'overig']]) {
+    await call('POST', '/recipients', { name, kind });
+  }
+
   // Drie identieke sets materiaal (force elements), elk in eigen stelling of kast.
   const fe = {};
   for (const name of ['FE Alpha', 'FE Bravo', 'FE Charlie']) fe[name] = (await call('POST', '/force-elements', { name })).id;
@@ -76,11 +81,6 @@ async function seed(fetchFn) {
   for (const [nr, name, unit, min, qty] of [['10000400002', 'Batterij AA (doos 24)', 'doos', 5, 7], ['10000400001', 'EHBO-koffer', 'st', 2, 2], ['10000400003', 'Afzetlint (rol)', 'rol', 5, 6]]) {
     ids[nr] = (await call('POST', '/articles', { article_number: nr, name, unit, min_stock: min })).id;
     await call('POST', '/actions/receive', { articleId: ids[nr], locationId: loc['Kast 2/Plank 2'], quantity: qty });
-  }
-
-  // Ontvangers: aan wie wordt uitgegeven (met eigen QR-code P0000x)
-  for (const [name, kind] of [['Ploeg 1', 'ploeg'], ['Ploeg 2', 'ploeg'], ['Ploeg 3', 'ploeg'], ['J. de Vries', 'persoon'], ['P. Jansen', 'persoon'], ['Werkplaats', 'overig']]) {
-    await call('POST', '/recipients', { name, kind });
   }
 
   // Een paar mutaties zodat de historie niet leeg is.
