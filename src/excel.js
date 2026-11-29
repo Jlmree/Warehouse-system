@@ -107,7 +107,7 @@ function guessType(name) {
 function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId = null } = {}) {
   const stats = {
     rows: rows.length, articlesCreated: 0, articlesUpdated: 0, serialsCreated: 0,
-    quantityAdded: 0, locationsCreated: 0, skipped: 0,
+    quantityAdded: 0, locationsCreated: 0, skipped: 0, existingAdded: 0,
   };
   const warnings = [];
   const warn = (row, msg) => { if (warnings.length < 200) warnings.push({ row, message: msg }); };
@@ -115,13 +115,26 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
   // Groepeer per artikelnummer om te bepalen of een artikel serienummers heeft.
   const groups = new Map();
   for (const r of rows) {
-    const nr = String(r.article_number || '').trim();
+    let nr = String(r.article_number || '').trim();
     if (!nr) { stats.skipped++; warn(r.row, 'Geen artikelnummer, rij overgeslagen'); continue; }
+    // Als tekst opgeslagen met scheidingstekens (10.000.123.456 of 10000 123 456): alleen de cijfers.
+    if (/^\d[\d .]*\d$/.test(nr) && /[ .]/.test(nr) && !inv.articleNumberOk(nr) && inv.articleNumberOk(nr.replace(/\D/g, ''))) nr = nr.replace(/\D/g, '');
     const key = nr.toLowerCase();
     if (!groups.has(key)) groups.set(key, { nr, rows: [] });
     groups.get(key).rows.push(r);
   }
 
+  // Artikelnummers die niet het verwachte formaat hebben: één samenvattende waarschuwing.
+  const odd = [...groups.values()].filter((g) => !inv.articleNumberOk(g.nr));
+  stats.oddNumbers = odd.length;
+  if (odd.length) {
+    const list = odd.slice(0, 8).map((g) => `${g.nr} (rij ${g.rows[0].row})`).join(', ');
+    warn(odd[0].rows[0].row, `${odd.length} artikelnummer${odd.length === 1 ? ' heeft' : 's hebben'} niet het verwachte formaat`
+      + `${inv.ARTICLE_NUMBER_HINT ? ` (${inv.ARTICLE_NUMBER_HINT})` : ''}: ${list}${odd.length > 8 ? ', …' : ''}. Ze worden wel geïmporteerd; controleer op typefouten.`);
+  }
+
+  const existedBefore = new Set();
+  const warnedAdd = new Set();
   db.exec('BEGIN IMMEDIATE');
   try {
     let fallbackLoc = defaultLocationId;
@@ -153,6 +166,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       if (names.size > 1) warn(grp[0].row, `Artikel ${nr} heeft verschillende benamingen; "${name}" gebruikt`);
 
       let art = db.prepare('SELECT * FROM articles WHERE article_number = ?').get(nr);
+      if (art) existedBefore.add(art.id);
       if (!art) {
         if (!name) warn(grp[0].row, `Artikel ${nr} heeft geen benaming`);
         const r = db.prepare(`INSERT INTO articles (article_number, name, force_element, min_stock, unit, serial_tracked)
@@ -189,7 +203,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
           if (qty && qty !== serials.length) warn(r.row, `Aantal (${qty}) komt niet overeen met het aantal serienummers (${serials.length}); serienummers gebruikt`);
           for (const sn of serials) {
             const ex = db.prepare('SELECT id FROM serial_items WHERE article_id = ? AND serial_number = ?').get(art.id, sn);
-            if (ex) { warn(r.row, `Serienummer ${sn} van ${nr} bestaat al; overgeslagen`); continue; }
+            if (ex) { stats.skipped++; warn(r.row, `Serienummer ${sn} van ${nr} bestaat al; overgeslagen`); continue; }
             const id = inv.createSerial(db, art.id, sn, loc);
             inv.logMovement(db, { userId, type: 'import', articleId: art.id, serialItemId: id, toLocationId: loc, quantity: 1, note: `Excel-import rij ${r.row}` });
             stats.serialsCreated++;
@@ -201,6 +215,11 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
             if (!Number.isFinite(qty) || qty < 0) { stats.skipped++; warn(r.row, `Ongeldig aantal "${r.quantity}"; overgeslagen`); continue; }
           }
           if (qty === 0) continue;
+          if (existedBefore.has(art.id) && !warnedAdd.has(art.id)) {
+            warnedAdd.add(art.id);
+            stats.existingAdded++;
+            warn(r.row, `Artikel ${nr} bestond al; de aantallen uit het bestand worden opgeteld bij de huidige voorraad`);
+          }
           inv.setStock(db, art.id, loc, inv.stockQty(db, art.id, loc) + qty);
           inv.logMovement(db, { userId, type: 'import', articleId: art.id, toLocationId: loc, quantity: qty, note: `Excel-import rij ${r.row}` });
           stats.quantityAdded += qty;
@@ -331,9 +350,9 @@ async function templateWorkbook() {
     { header: 'Locatie', width: 35 },
     { header: 'Minimum', width: 10 },
   ];
-  ws.addRow(['10001', 'Voorbeeld bulkartikel', 'Groep 1', '', 25, 'Stelling A / Plank 1', 5]);
-  ws.addRow(['10002', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0001', '', 'Kast 1 / Plank 2', '']);
-  ws.addRow(['10002', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0002', '', 'Kast 1 / Plank 2', '']);
+  ws.addRow(['10000123456', 'Voorbeeld bulkartikel', 'Groep 1', '', 25, 'Stelling A / Plank 1', 5]);
+  ws.addRow(['20000654321', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0001', '', 'Kast 1 / Plank 2', '']);
+  ws.addRow(['20000654321', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0002', '', 'Kast 1 / Plank 2', '']);
   styleHeader(ws);
   const notes = wb.addWorksheet('Uitleg');
   [

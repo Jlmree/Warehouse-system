@@ -5,6 +5,7 @@ const auth = require('./auth');
 const inv = require('./inventory');
 const excel = require('./excel');
 const labels = require('./labels');
+const QRCode = require('qrcode');
 
 const LOCATION_TYPES = ['ruimte', 'stelling', 'plank', 'palletbox', 'kast', 'vak', 'overig'];
 
@@ -65,7 +66,7 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
-  r.get('/me', lezer, (req, res) => res.json(req.user));
+  r.get('/me', lezer, (req, res) => res.json({ ...req.user, articleNumber: { pattern: inv.ARTICLE_NUMBER_PATTERN, hint: inv.ARTICLE_NUMBER_HINT } }));
 
   r.post('/me/password', lezer, (req, res) => {
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
@@ -366,7 +367,7 @@ function createApp(db) {
   r.get('/scan/:code', lezer, (req, res) => {
     const hit = inv.resolveCode(db, req.params.code);
     if (hit.type === 'article') return res.json({ type: 'article', article: articleDetail(hit.id) });
-    if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, false) });
+    if (hit.type === 'location') return res.json({ type: 'location', location: locationDetail(hit.id, true) });
     if (hit.type === 'serial') {
       const s = inv.getSerial(db, hit.id);
       return res.json({ type: 'serial', serialId: s.id, article: articleDetail(s.article_id) });
@@ -460,12 +461,22 @@ function createApp(db) {
     });
   });
 
+  // Losse QR-code als SVG, om op het scherm te tonen
+  r.get('/qr/:code', lezer, wrap(async (req, res) => {
+    const code = str(req.params.code, 100);
+    if (!code) throw inv.bad('Lege code');
+    const svg = await QRCode.toString(code, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(svg);
+  }));
+
   // ------------------------------------------------------------ labels
   r.get('/labels/formats', lezer, (_req, res) => {
     res.json(Object.entries(labels.SHEETS).map(([id, s]) => ({ id, name: s.name })).concat([{ id: 'roll', name: 'Labelprinter: 1 label per pagina (eigen maat)' }]));
   });
 
-  r.get('/labels', lezer, (req, res) => {
+  r.get('/labels', lezer, wrap(async (req, res) => {
     const type = req.query.type;
     const idList = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
     const paths = inv.locationPaths(db);
@@ -496,6 +507,11 @@ function createApp(db) {
       let rows;
       if (req.query.article) {
         rows = db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.article_id = ? AND s.status != 'afgeschreven' ORDER BY s.serial_number").all(Number(req.query.article));
+      } else if (req.query.all === '1') {
+        // Alle serienummers (eventueel van één force element), niet de afgeschreven.
+        rows = req.query.fe
+          ? db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' AND a.force_element = ? ORDER BY a.article_number, s.serial_number").all(String(req.query.fe))
+          : db.prepare("SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.status != 'afgeschreven' ORDER BY a.article_number, s.serial_number").all();
       } else {
         rows = idList.length ? db.prepare(`SELECT s.*, a.article_number, a.name FROM serial_items s JOIN articles a ON a.id = s.article_id WHERE s.id IN (${ph()}) ORDER BY a.article_number, s.serial_number`).all(...idList) : [];
       }
@@ -505,13 +521,14 @@ function createApp(db) {
     }
     if (!items.length) throw inv.bad('Geen labels geselecteerd');
     if (items.length > 5000) throw inv.bad('Maximaal 5000 labels per keer');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="labels-${type}.pdf"`);
-    labels.buildPdf(items, {
+    const pdf = await labels.buildPdf(items, {
       format: req.query.format, width: req.query.width, height: req.query.height,
       skip: req.query.skip, copies: req.query.copies, border: req.query.border === '1',
-    }).pipe(res);
-  });
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="labels-${type}.pdf"`);
+    res.send(pdf);
+  }));
 
   app.use('/api', r);
   app.use('/api', (_req, res) => res.status(404).json({ error: 'Niet gevonden' }));

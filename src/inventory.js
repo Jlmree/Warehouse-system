@@ -225,6 +225,17 @@ const TOTAL_SQL = `
      ELSE (SELECT COALESCE(SUM(quantity), 0) FROM stock st WHERE st.article_id = a.id) END)`;
 
 /** Zoek wat een gescande code is: artikel, locatie of serienummer. */
+// Verwacht formaat van artikelnummers. Standaard: 11 cijfers, beginnend met 1000 of 2000
+// (dus ook 10000 en 20000). Aan te passen met ARTICLE_NUMBER_PATTERN; leeg = geen controle.
+const ENV = typeof process !== 'undefined' && process.env ? process.env : {};
+const ARTICLE_NUMBER_PATTERN = ENV.ARTICLE_NUMBER_PATTERN ?? '^[12]000\\d{7}$';
+const ARTICLE_NUMBER_HINT = ENV.ARTICLE_NUMBER_HINT
+  ?? (ENV.ARTICLE_NUMBER_PATTERN == null ? '11 cijfers, begint met 1000, 10000, 2000 of 20000' : '');
+let articleNumberRe = null;
+try { articleNumberRe = ARTICLE_NUMBER_PATTERN ? new RegExp(ARTICLE_NUMBER_PATTERN) : null; } catch { articleNumberRe = null; }
+/** true als het nummer het verwachte formaat heeft (of als er geen controle is ingesteld). */
+const articleNumberOk = (nr) => !articleNumberRe || articleNumberRe.test(String(nr));
+
 function resolveCode(db, raw) {
   const code = String(raw || '').trim();
   if (!code) throw bad('Lege code');
@@ -236,6 +247,11 @@ function resolveCode(db, raw) {
   if (/^S\d{5,}$/.test(upper) && (r = tryCode('serial_items'))) return { type: 'serial', id: r.id };
   r = db.prepare('SELECT id FROM articles WHERE article_number = ?').get(code);
   if (r) return { type: 'article', id: r.id };
+  // Getypt met spaties, punten of streepjes (bijv. 10000 123 456): probeer alleen de cijfers.
+  if (/^[\d .\-]+$/.test(code) && /[ .\-]/.test(code)) {
+    r = db.prepare('SELECT id FROM articles WHERE article_number = ?').get(code.replace(/\D/g, ''));
+    if (r) return { type: 'article', id: r.id };
+  }
   const serials = db.prepare('SELECT id FROM serial_items WHERE serial_number = ? COLLATE NOCASE').all(code);
   if (serials.length === 1) return { type: 'serial', id: serials[0].id };
   if (serials.length > 1) return { type: 'serial_multiple', ids: serials.map((s) => s.id) };
@@ -249,4 +265,5 @@ module.exports = {
   getArticle, getLocation, getSerial, createSerial, logMovement, stockQty, setStock,
   receive, move, issue, count, writeOffSerial,
   locationPaths, descendantIds, resolveCode, TOTAL_SQL,
+  articleNumberOk, ARTICLE_NUMBER_PATTERN, ARTICLE_NUMBER_HINT,
 };

@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/server.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch src/server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build:demo": "node demo/build.js"
   },
   "engines": {
     "node": ">=22.13"
@@ -20,5 +21,11 @@
     "pdfkit": "^0.17.2",
     "qrcode": "^1.5.4",
     "selfsigned": "^2.4.1"
+  },
+  "devDependencies": {
+    "buffer": "^6.0.3",
+    "esbuild": "^0.24.2",
+    "pdfkit-standalone": "npm:pdfkit@^0.15.2",
+    "sql.js": "^1.10.3"
   }
 }

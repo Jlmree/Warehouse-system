@@ -51,7 +51,7 @@ Werkt https niet? Dan kun je op de scanpagina nog steeds de knop **Foto** gebrui
 
    | Kolom | Verplicht | Opmerking |
    |---|---|---|
-   | Artikelnummer | ja | Dubbele nummers worden samengevoegd |
+   | Artikelnummer | ja | Dubbele nummers worden samengevoegd. Als getal of als tekst, ook met spaties of punten. Nummers die niet 11 cijfers zijn of niet met 1000/2000 beginnen, krijgen een waarschuwing (zie `ARTICLE_NUMBER_PATTERN`) |
    | Benaming | | |
    | Force element | | De groep waar het artikel bij hoort |
    | Serienummer | | Eén per rij, of meerdere gescheiden door `,` of `;`. Het artikel wordt dan per stuk gevolgd |
@@ -103,6 +103,8 @@ docker compose up -d --build
 | `TLS_HOSTS` | | IP-adressen/namen voor het zelf gemaakte certificaat, komma-gescheiden |
 | `TLS_KEY`, `TLS_CERT` | | Eigen certificaatbestanden |
 | `BACKUP_KEEP` | `14` | Aantal dagelijkse back-ups dat bewaard blijft |
+| `ARTICLE_NUMBER_PATTERN` | `^[12]000\d{7}$` | Verwacht formaat van artikelnummers (reguliere expressie). Afwijkende nummers geven een waarschuwing bij import en invoer, maar worden wel opgeslagen. Leeg = geen controle |
+| `ARTICLE_NUMBER_HINT` | `11 cijfers, begint met 1000, 10000, 2000 of 20000` | Uitleg van dat formaat in de app |
 
 ## Ontwikkelen zonder Docker
 
@@ -115,3 +117,7 @@ npm test
 ```
 
 Techniek: Node.js + Express, SQLite (`node:sqlite`), een frontend zonder build-stap (`public/`), `html5-qrcode` voor de camera, `pdfkit` + `qrcode` voor labels en `exceljs` voor Excel.
+
+## Browser-demo
+
+`npm run build:demo` maakt `demo/dist/demo.html`: één HTML-bestand waarin de hele app (ook de server-code uit `src/`) in de browser draait, met SQLite in het geheugen en voorbeelddata. Dit is alleen bedoeld om uit te proberen. De gegevens blijven in die ene browser en de live camera werkt er niet (gebruik de knop *Foto*).

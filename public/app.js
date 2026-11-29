@@ -3,12 +3,15 @@
 
 // ================================================================ hulpfuncties
 const $ = (sel, root = document) => root.querySelector(sel);
+// In de browser-demo draait de server in de pagina zelf (zie demo/).
+const DEMO = !!window.WMS_DEMO;
+const doFetch = (url, init) => (window.WMS_FETCH || fetch)(url, init);
 const main = () => $('#main');
 
 /** Maak een DOM-element: h('div', {class: 'x', onclick: fn}, 'tekst', kind, ...) */
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
-  if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
+  if (attrs != null && attrs !== false && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
@@ -34,10 +37,11 @@ function put(el, ...kids) {
 }
 
 async function api(method, url, body, opts = {}) {
+  if (url === '/login') opts = { ...opts, allow401: true };
   const init = { method, headers: {} };
   if (body instanceof Blob || body instanceof ArrayBuffer) { init.body = body; init.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { init.body = JSON.stringify(body); init.headers['Content-Type'] = 'application/json'; }
-  const r = await fetch('/api' + url, init);
+  const r = await doFetch('/api' + url, init);
   let data = null;
   try { data = await r.json(); } catch { /* geen json */ }
   if (r.status === 401 && !opts.allow401) { state.user = null; go('#/login'); throw new Error('Niet ingelogd'); }
@@ -48,6 +52,26 @@ const GET = (u) => api('GET', u);
 const POST = (u, b) => api('POST', u, b ?? {});
 const PUT = (u, b) => api('PUT', u, b);
 const DEL = (u) => api('DELETE', u);
+
+/** Open of download een bestand dat de server maakt (PDF, Excel). */
+async function openFile(url, filename) {
+  if (!DEMO) {
+    if (filename.endsWith('.pdf')) window.open(url, '_blank');
+    else location.href = url;
+    return;
+  }
+  try {
+    const r = await doFetch(url, { method: 'GET', headers: {} });
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error || `Fout ${r.status}`);
+    const blob = await r.blob();
+    const downloads = await window.claude?.use?.('downloads');
+    if (!downloads) { toast('Downloaden is hier niet beschikbaar', 'err'); return; }
+    await downloads.save({ filename, data: blob });
+  } catch (e) {
+    if (e?.code === 'declined') return;
+    toast(e?.message || 'Downloaden mislukt', 'err');
+  }
+}
 
 let toastTimer;
 function toast(msg, kind = '') {
@@ -90,13 +114,23 @@ function dialog(title, body, buttons) {
   if (!d.open) d.showModal();
   return d;
 }
-const closeDialog = () => { const d = $('#dialog'); if (d.open) d.close(); };
+const closeDialog = () => { const d = $('#dialog'); if (d.open) d.close(); d.replaceChildren(); };
 
 function confirmDialog(title, text, okText = 'OK') {
   return new Promise((resolve) => {
-    const done = (v) => { closeDialog(); resolve(v); };
+    const d = $('#dialog');
+    let settled = false;
+    // Een 'close' van een vorig venster komt pas later binnen; alleen echt sluiten telt.
+    const onClose = () => { if (!d.open) done(false); };
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      d.removeEventListener('close', onClose);
+      closeDialog();
+      resolve(v);
+    };
     dialog(title, h('p', text), [h('button', { onclick: () => done(false) }, 'Annuleren'), h('button', { class: 'primary', onclick: () => done(true) }, okText)]);
-    $('#dialog').addEventListener('close', () => resolve(false), { once: true });
+    d.addEventListener('close', onClose);
   });
 }
 
@@ -131,6 +165,29 @@ function formDialog(title, fields, onSave, saveText = 'Opslaan') {
   setTimeout(() => Object.values(inputs)[0]?.focus(), 50);
 }
 
+// ================================================================ QR-codes op het scherm
+const qrCache = new Map();
+/** Toon de QR-code van een code (A00001, L00002, S00003) als afbeelding. */
+function qrBox(code, size = 120) {
+  const box = h('div', { class: 'qr', style: `width:${size}px;height:${size}px`, title: code });
+  const load = qrCache.get(code) || doFetch('/api/qr/' + encodeURIComponent(code), { method: 'GET', headers: {} })
+    .then((r) => (r.ok ? r.text() : ''));
+  qrCache.set(code, load);
+  load.then((svg) => {
+    if (!svg.trim().startsWith('<svg')) return;
+    const img = new Image();
+    img.alt = `QR-code ${code}`;
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    put(box, img);
+  }).catch(() => {});
+  return box;
+}
+
+function qrCard(code, title, sub) {
+  return h('div', { class: 'qrcard' }, qrBox(code, 132), h('div', { class: 'qrtext' },
+    h('div', { class: 'mono', style: 'font-weight:700' }, code), h('div', { class: 'small' }, title), sub ? h('div', { class: 'muted small' }, sub) : null));
+}
+
 // ================================================================ labels
 let labelFormats = null;
 async function labelDialog(type, query, count) {
@@ -150,8 +207,8 @@ async function labelDialog(type, query, count) {
     const o = { format: fmt.value, width: +w.value, height: +hh.value, copies: +copies.value || 1, border: border.checked };
     store.set('labelopts', o);
     const p = new URLSearchParams({ type, ...query, format: o.format, copies: o.copies, skip: skip.value || 0, width: o.width, height: o.height, border: o.border ? 1 : 0 });
-    window.open('/api/labels?' + p.toString(), '_blank');
     closeDialog();
+    openFile('/api/labels?' + p.toString(), `labels-${type}.pdf`);
   };
   dialog(`QR-labels printen${count ? ` (${count})` : ''}`, h('div', { class: 'stack' },
     h('label', { class: 'f' }, h('span', 'Formaat'), fmt), rollBox, sheetBox,
@@ -210,7 +267,7 @@ const scanner = {
 })();
 
 function handleGlobalScan(code) {
-  if (location.hash.startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
+  if (curHash().startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
   else { scanPage.pending = code; go('#/scan'); }
 }
 
@@ -218,7 +275,22 @@ function handleGlobalScan(code) {
 const state = { user: null };
 const routes = [];
 const route = (re, fn) => routes.push([re, fn]);
-const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+let demoRoute = '#/';
+const curHash = () => (DEMO ? demoRoute : location.hash || '#/');
+const go = (hash) => {
+  if (DEMO) { demoRoute = hash; window.scrollTo(0, 0); render(); }
+  else if (location.hash === hash) render();
+  else location.hash = hash;
+};
+// In de demo navigeren we zonder de adresbalk te wijzigen.
+if (DEMO) {
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest?.('a[href^="#"]');
+    if (!a || e.defaultPrevented) return;
+    e.preventDefault();
+    go(a.getAttribute('href'));
+  });
+}
 
 const NAV = [
   { href: '#/', label: 'Overzicht', ic: '🏠' },
@@ -226,13 +298,14 @@ const NAV = [
   { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
   { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
   { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
+  { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
   { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
   { href: '#/gebruikers', label: 'Gebruikers', ic: '👥', desktop: true, role: 'admin' },
   { href: '#/meer', label: 'Meer', ic: '☰', mobile: true },
 ];
 
 function renderNav() {
-  const cur = location.hash || '#/';
+  const cur = curHash();
   const active = (href) => (href === '#/' ? cur === '#/' || cur === '' : cur.startsWith(href)) ? 'active' : '';
   const items = NAV.filter((n) => !n.role || can(n.role));
   put($('#mainnav'), ...items.filter((n) => !n.mobile).map((n) => h('a', { href: n.href, class: active(n.href) }, n.label)));
@@ -241,8 +314,21 @@ function renderNav() {
   $('#me').textContent = `👤 ${state.user.display_name || state.user.username}`;
 }
 
+// Eén weergave tegelijk; wie tijdens het laden wegklikt, krijgt daarna de nieuwste pagina.
+let rendering = false;
+let renderAgain = false;
 async function render() {
-  const hash = location.hash || '#/';
+  if (rendering) { renderAgain = true; return; }
+  rendering = true;
+  try {
+    do { renderAgain = false; await renderOnce(); } while (renderAgain);
+  } finally {
+    rendering = false;
+  }
+}
+
+async function renderOnce() {
+  const hash = curHash();
   if (!hash.startsWith('#/scan')) scanner.stop();
   closeDialog();
   if (!state.user && hash !== '#/login') {
@@ -261,8 +347,11 @@ async function render() {
   }
   put(main(), h('p', 'Pagina niet gevonden.'));
 }
-window.addEventListener('hashchange', render);
-window.addEventListener('DOMContentLoaded', render);
+if (!DEMO) {
+  window.addEventListener('hashchange', render);
+  window.addEventListener('DOMContentLoaded', render);
+}
+window.WMS_RENDER = render;
 
 // ================================================================ inloggen
 route(/^#\/login$/, async () => {
@@ -324,6 +413,7 @@ route(/^#\/?$/, async () => {
 
 route(/^#\/meer$/, async () => {
   put(main(), h('h1', 'Meer'), h('div', { class: 'card tight list' },
+    h('a', { href: '#/qr' }, h('div', { class: 'main t' }, '▦ QR-codes bekijken en printen')),
     h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
     h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
     can('admin') ? h('a', { href: '#/gebruikers' }, h('div', { class: 'main t' }, '👥 Gebruikers')) : null,
@@ -362,7 +452,7 @@ route(/^#\/scan$/, async () => {
   const photoBtn = h('button', { type: 'button', onclick: () => photoInput.click() }, '🖼️ Foto');
   const reader = h('div', { id: 'reader' });
   const panel = h('div');
-  const secure = window.isSecureContext;
+  const secure = window.isSecureContext && !DEMO;
 
   const setCam = async (on) => {
     try {
@@ -414,11 +504,17 @@ route(/^#\/scan$/, async () => {
     put(panel);
     if (flow.stage === 'start') {
       panel.append(h('p', { class: 'hint' }, expectText()));
-      if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
+      if (DEMO) panel.append(h('div', { class: 'notice small' }, 'In deze demo werkt de live camera niet. Tik op "Foto" om een QR-label te fotograferen, of typ een code, bijvoorbeeld A00001 (artikel) of L00002 (locatie).'));
+      else if (!secure) panel.append(h('div', { class: 'notice small' }, 'De live camera werkt alleen via https://. Gebruik de knop "Foto", een losse scanner, of open de app via het https-adres (zie handleiding).'));
       flow.expect = 'start';
       return;
     }
     if (flow.stage === 'location') return drawLocation();
+    if (flow.presetLocation && flow.article) {
+      panel.append(h('div', { class: 'notice ok small row' },
+        h('span', { class: 'grow' }, `📍 Je werkt op ${flow.presetLocation.path}. Die locatie wordt voorgesteld bij de volgende actie.`),
+        h('button', { class: 'link', onclick: () => { flow.presetLocation = null; draw(); } }, 'Loslaten')));
+    }
     if (flow.article) panel.append(articleCard(flow.article));
     if (!flow.action) {
       flow.expect = 'start';
@@ -442,23 +538,26 @@ route(/^#\/scan$/, async () => {
 
   function drawLocation() {
     const l = flow.location;
+    const total = l.bulk.reduce((n, b) => n + b.quantity, 0) + l.serials.length;
     panel.append(h('div', { class: 'card' },
-      h('div', { style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
+      h('div', { class: 'row' }, h('div', { class: 'grow', style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`), h('b', `${total} st`)),
       h('div', { class: 'muted small' }, l.path, ' · ', h('span', { class: 'mono' }, l.code)),
       l.bulk.length || l.serials.length ? h('div', { class: 'list', style: 'margin:8px -14px -14px' },
-        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number)), h('div', { class: 'q' }, b.quantity),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id) }, 'Kies') : null)),
-        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`)), h('div', { class: 'q' }, '1'),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id) }, 'Kies') : null)))
+        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, b.location_id !== l.id ? ` · 📍 ${b.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, b.quantity),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id, null, b.location_id) }, 'Kies') : null)),
+        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`, s.location_id !== l.id ? ` · 📍 ${s.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, '1'),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id, s.location_id) }, 'Kies') : null)))
         : h('p', { class: 'muted' }, 'Deze locatie is leeg.')));
     panel.append(h('p', { class: 'hint' }, 'Scan een artikel om het hier te ontvangen, of kies een artikel hierboven.'),
       h('div', { class: 'row' }, h('a', { class: 'btn', href: `#/locatie/${l.id}` }, 'Locatie openen'), h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
     flow.expect = 'start';
   }
 
-  async function pickArticleFromLocation(articleId, serialId) {
+  async function pickArticleFromLocation(articleId, serialId, locId) {
     const a = (await GET(`/articles/${articleId}`));
-    const loc = flow.location;
+    const loc = locId && locId !== flow.location.id
+      ? { id: locId, path: (allLocations || []).find((x) => x.id === locId)?.path || flow.location.path }
+      : flow.location;
     reset();
     flow.stage = 'article'; flow.article = a; flow.serialId = serialId || null; flow.presetLocation = loc;
     draw();
@@ -598,10 +697,10 @@ route(/^#\/scan$/, async () => {
         else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
       } else if (act === 'telling') {
         const r = await POST('/actions/count', { ...base, locationId: flow.to.id, countedQuantity: +flow.qty });
-        if (r.difference !== 0) toast(`Verschil ${r.difference > 0 ? '+' : ''}${r.difference} verwerkt`, 'ok');
+        flow.countMsg = r.difference === 0 ? 'Telling klopt' : `Telling opgeslagen, verschil ${r.difference > 0 ? '+' : ''}${r.difference}`;
       }
       feedback(true);
-      const msg = `${MOVE_LABEL[act]} opgeslagen`;
+      const msg = flow.countMsg || `${MOVE_LABEL[act]} opgeslagen`;
       const fresh = await GET(`/articles/${a.id}`);
       const keepLoc = flow.presetLocation;
       reset(msg);
@@ -727,17 +826,26 @@ route(/^#\/artikelen$/, async () => {
       h('button', { onclick: () => {
         if (selected.size) labelDialog('articles', { ids: [...selected].join(',') }, selected.size);
         else labelDialog('articles', { all: 1, fe: fe.value }, fe.value ? undefined : total);
-      } }, '🏷️ Labels')),
+      } }, '🏷️ Labels'),
+      h('button', { title: 'Labels voor alle serienummers (van het gekozen force element)', onclick: () => labelDialog('serials', { all: 1, fe: fe.value }) }, '🏷️ Serie-labels')),
     listEl);
   load(false);
 });
 
+/** Controle van het artikelnummerformaat dat de server opgeeft (leeg patroon = alles goed). */
+function articleNumberOk(nr) {
+  const p = state.user?.articleNumber?.pattern;
+  if (!p) return true;
+  try { return new RegExp(p).test(nr); } catch { return true; }
+}
+
 async function editArticle(a) {
   const fes = await GET('/force-elements');
   const dl = h('datalist', { id: 'fe-list' }, fes.map((f) => h('option', { value: f.name })));
+  let oddConfirmed = null;
   document.body.append(dl);
   formDialog(a ? 'Artikel bewerken' : 'Nieuw artikel', [
-    { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true },
+    { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true, inputmode: 'numeric', hint: state.user?.articleNumber?.hint || '' },
     { name: 'name', label: 'Benaming', value: a?.name, required: true },
     { name: 'force_element', label: 'Force element (groep)', value: a?.force_element },
     { name: 'unit', label: 'Eenheid', value: a?.unit || 'st' },
@@ -745,6 +853,12 @@ async function editArticle(a) {
     { name: 'serial_tracked', label: 'Volgen per serienummer', type: 'checkbox', value: a?.serial_tracked },
     { name: 'description', label: 'Omschrijving / opmerking', type: 'textarea', value: a?.description },
   ], async (v) => {
+    // Afwijkend nummer: eerst waarschuwen; nogmaals Opslaan met hetzelfde nummer slaat het toch op.
+    const nr = String(v.article_number || '').trim();
+    if (!articleNumberOk(nr) && nr !== a?.article_number && nr !== oddConfirmed) {
+      oddConfirmed = nr;
+      throw new Error(`${nr} heeft niet het gebruikelijke formaat (${state.user.articleNumber.hint || state.user.articleNumber.pattern}). Klopt het toch? Tik nogmaals op Opslaan.`);
+    }
     if (a) { await PUT(`/articles/${a.id}`, v); toast('Opgeslagen', 'ok'); render(); }
     else { const r = await POST('/articles', v); toast('Artikel aangemaakt', 'ok'); go(`#/artikel/${r.id}`); }
   });
@@ -765,7 +879,7 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, a.name),
       can('beheerder') ? h('button', { onclick: () => editArticle(a) }, '✏️ Bewerken') : null,
       h('button', { onclick: () => labelDialog('articles', { ids: a.id }, 1) }, '🏷️ Label')),
-    h('div', { class: 'card' }, h('div', { class: 'formgrid small' },
+    h('div', { class: 'card detailcard' }, qrBox(a.code, 120), h('div', { class: 'formgrid small grow' },
       h('div', h('div', { class: 'muted' }, 'Artikelnummer'), h('b', a.article_number)),
       h('div', h('div', { class: 'muted' }, 'Force element'), h('b', a.force_element || '—')),
       h('div', h('div', { class: 'muted' }, 'Totaal op voorraad'), h('b', `${a.total} ${a.unit}`), a.min_stock > 0 ? h('span', { class: `badge ${a.total < a.min_stock ? 'err' : 'ok'}`, style: 'margin-left:6px' }, `min ${a.min_stock}`) : null),
@@ -803,6 +917,7 @@ function editSerial(s) {
     { name: 'serial_number', label: 'Serienummer', value: s.serial_number },
     { name: 'notes', label: 'Opmerking', type: 'textarea', value: s.notes },
   ], async (v) => { await PUT(`/serials/${s.id}`, v); toast('Opgeslagen', 'ok'); render(); });
+  $('#dialog .db').prepend(h('div', { class: 'center', style: 'margin-bottom:10px' }, h('div', { style: 'display:inline-block' }, qrBox(s.code, 140)), h('div', { class: 'mono small' }, s.code)));
   if (s.status === 'op_voorraad') {
     $('#dialog .df').prepend(h('button', { class: 'danger', onclick: async () => {
       closeDialog();
@@ -892,7 +1007,11 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
       h('button', { onclick: () => labelDialog('locations', { ids: l.id }, 1) }, '🏷️ Label'),
       l.children.length ? h('button', { onclick: () => labelDialog('locations', { tree: l.id }) }, '🏷️ Met sublocaties') : null),
-    h('div', { class: 'muted small', style: 'margin:-6px 0 10px' }, `${l.type} · `, h('span', { class: 'mono' }, l.code), l.notes ? ` · ${l.notes}` : ''),
+    h('div', { class: 'card detailcard' }, qrBox(l.code, 120), h('div', { class: 'small grow' },
+      h('div', h('span', { class: 'muted' }, 'Soort: '), h('b', l.type)),
+      h('div', h('span', { class: 'muted' }, 'QR-code: '), h('b', { class: 'mono' }, l.code)),
+      h('div', h('span', { class: 'muted' }, 'Pad: '), l.path),
+      l.notes ? h('div', h('span', { class: 'muted' }, 'Opmerking: '), l.notes) : null)),
     can('beheerder') ? h('div', { class: 'row', style: 'margin-bottom:12px' },
       h('button', { onclick: () => editLocation(null, l.id) }, '+ Sublocatie'),
       h('button', { onclick: () => bulkLocations(l) }, '+ Meerdere (Plank 1–n)'),
@@ -910,6 +1029,40 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
     h('h2', 'Historie'),
     hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
   );
+});
+
+// ================================================================ QR-overzicht
+route(/^#\/qr$/, async () => {
+  const tab = store.get('qrtab', 'locaties');
+  const grid = h('div', { class: 'qrgrid' });
+  const q = h('input', { type: 'search', placeholder: 'Filter…' });
+  const tabs = h('div', { class: 'row' });
+  let items = [];
+  const drawGrid = () => {
+    const t = q.value.toLowerCase();
+    const shown = items.filter((i) => !t || `${i.code} ${i.title} ${i.sub}`.toLowerCase().includes(t)).slice(0, 300);
+    put(grid, shown.map((i) => h('a', { href: i.href, style: 'color:inherit;text-decoration:none' }, qrCard(i.code, i.title, i.sub))),
+      !shown.length ? h('p', { class: 'muted' }, 'Niets gevonden.') : null);
+  };
+  const load = async (which) => {
+    store.set('qrtab', which);
+    put(tabs, ['locaties', 'artikelen'].map((w) => h('button', { class: w === which ? 'primary' : '', onclick: () => load(w) }, w === 'locaties' ? 'Locaties' : 'Artikelen')),
+      h('span', { class: 'spacer' }),
+      h('button', { onclick: () => labelDialog(which === 'locaties' ? 'locations' : 'articles', { all: 1 }, items.length) }, '🏷️ Alles als PDF printen'));
+    if (which === 'locaties') {
+      const { rows } = await GET('/locations');
+      items = rows.map((l) => ({ code: l.code, title: l.name, sub: l.path.includes(' › ') ? l.path.slice(0, l.path.lastIndexOf(' › ')) : l.type, href: `#/locatie/${l.id}` }));
+    } else {
+      const r = await GET('/articles?limit=500');
+      items = r.rows.map((a) => ({ code: a.code, title: a.name, sub: `${a.article_number}${a.force_element ? ' · ' + a.force_element : ''}`, href: `#/artikel/${a.id}` }));
+    }
+    drawGrid();
+  };
+  q.addEventListener('input', debounce(drawGrid, 150));
+  put(main(), h('h1', 'QR-codes'),
+    h('p', { class: 'muted small' }, 'Elke locatie en elk artikel heeft een eigen QR-code. Scan ze met de knop Scannen. Om ze op stickers te printen gebruik je "Alles als PDF printen".'),
+    h('div', { class: 'card stack' }, tabs, q), grid);
+  load(tab);
 });
 
 // ================================================================ historie
@@ -941,6 +1094,7 @@ route(/^#\/import$/, async () => {
     put(out, h('div', { class: `card ${r.dryRun ? '' : ''}` },
       h('h2', { style: 'margin-top:0' }, r.dryRun ? 'Voorbeeld (nog niets opgeslagen)' : '✅ Import voltooid'),
       h('p', { class: 'small muted' }, `Tabblad "${r.sheet}", herkende kolommen: ${r.columns.join(', ')}`),
+      s.existingAdded ? h('div', { class: 'notice' }, `Let op: ${s.existingAdded} artikel${s.existingAdded === 1 ? '' : 'en'} bestond${s.existingAdded === 1 ? '' : 'en'} al. De aantallen uit het bestand worden opgeteld bij de huidige voorraad. Importeer hetzelfde bestand dus niet twee keer.`) : null,
       h('table', h('tbody',
         h('tr', h('td', 'Rijen gelezen'), h('td', { class: 'right' }, s.rows)),
         h('tr', h('td', 'Nieuwe artikelen'), h('td', { class: 'right' }, s.articlesCreated)),
@@ -954,7 +1108,8 @@ route(/^#\/import$/, async () => {
         e.target.disabled = true;
         try { showResult(await api('POST', '/import?commit=1', buf)); allLocations = null; toast('Import opgeslagen', 'ok'); } catch (x) { toast(x.message, 'err'); e.target.disabled = false; }
       } }, 'Importeren') : null,
-      !r.dryRun ? h('div', { class: 'row', style: 'margin-top:12px' }, h('a', { class: 'btn', href: '#/artikelen' }, 'Naar artikelen'), h('button', { onclick: () => labelDialog('articles', { all: 1 }) }, '🏷️ Alle artikellabels')) : null));
+      !r.dryRun ? h('div', { class: 'row', style: 'margin-top:12px' }, h('a', { class: 'btn', href: '#/artikelen' }, 'Naar artikelen'), h('button', { onclick: () => labelDialog('articles', { all: 1 }) }, '🏷️ Alle artikellabels'),
+        s.serialsCreated ? h('button', { onclick: () => labelDialog('serials', { all: 1 }) }, '🏷️ Alle serie-labels') : null) : null));
   };
   file.addEventListener('change', async () => {
     const f = file.files[0];
@@ -968,14 +1123,15 @@ route(/^#\/import$/, async () => {
     h('div', { class: 'card' },
       h('h2', { style: 'margin-top:0' }, '⬇️ Exporteren'),
       h('p', { class: 'small muted' }, 'Excel met tabbladen Artikelen, Voorraad per locatie, Serienummers, Locaties en Historie.'),
-      h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/api/export' }, 'Download voorraad (.xlsx)'), h('a', { class: 'btn', href: '/api/export?history=0' }, 'Zonder historie'),
-        can('admin') ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => openFile('/api/export', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Download voorraad (.xlsx)'),
+        h('button', { onclick: () => openFile('/api/export?history=0', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Zonder historie'),
+        can('admin') && !DEMO ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
     can('beheerder') ? h('div', { class: 'card stack' },
       h('h2', { style: 'margin-top:0' }, '⬆️ Importeren'),
       h('p', { class: 'small' }, 'Kolommen die herkend worden: ', h('b', 'Artikelnummer'), ' (verplicht), Benaming, Force element, Serienummer, Aantal, Locatie, Minimum. ',
         'Dubbele artikelnummers worden samengevoegd. Rijen met een serienummer worden per stuk gevolgd. Zonder kolom Aantal telt elke rij als 1. ',
         'Zonder locatie komt alles in "Nog in te delen"; daarna verplaats je het met scannen.'),
-      h('p', h('a', { href: '/api/import/template' }, 'Voorbeeldbestand downloaden')),
+      h('p', h('button', { class: 'link', onclick: () => openFile('/api/import/template', 'import-voorbeeld.xlsx') }, 'Voorbeeldbestand downloaden')),
       file, h('p', { class: 'hint' }, 'Je krijgt eerst een voorbeeld te zien; pas na "Importeren" wordt er iets opgeslagen.'),
       out) : null);
 });
