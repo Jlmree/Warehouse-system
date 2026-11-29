@@ -107,8 +107,9 @@ function guessType(name) {
 function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId = null } = {}) {
   const stats = {
     rows: rows.length, articlesCreated: 0, articlesUpdated: 0, serialsCreated: 0,
-    quantityAdded: 0, locationsCreated: 0, skipped: 0, existingAdded: 0,
+    quantityAdded: 0, locationsCreated: 0, skipped: 0, existingAdded: 0, feCreated: 0,
   };
+  const perFe = new Map(); // naam -> aantal stuks
   const warnings = [];
   const warn = (row, msg) => { if (warnings.length < 200) warnings.push({ row, message: msg }); };
 
@@ -148,6 +149,18 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       stats.locationsCreated++;
       return fallbackLoc;
     };
+    const feCache = new Map();
+    const feFor = (text) => {
+      const n = String(text || '').trim();
+      const k = n.toLowerCase();
+      if (!feCache.has(k)) {
+        const existed = !n || inv.feByName(db, n, { create: false }) != null;
+        feCache.set(k, inv.feByName(db, n));
+        if (!existed) stats.feCreated++;
+      }
+      return feCache.get(k);
+    };
+    const countFe = (text, q) => { const n = String(text || '').trim() || '(geen force element)'; perFe.set(n, (perFe.get(n) || 0) + q); };
     const locCache = new Map();
     const locFor = (text) => {
       if (!text) return fallback();
@@ -159,7 +172,6 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
     for (const { nr, rows: grp } of groups.values()) {
       const hasSerials = grp.some((r) => splitSerials(r.serial).length > 0);
       const name = grp.map((r) => r.name).find(Boolean) || '';
-      const fe = grp.map((r) => r.force_element).find(Boolean) || '';
       const minStock = grp.map((r) => r.min_stock).find(Boolean);
       const unit = grp.map((r) => r.unit).find(Boolean);
       const names = new Set(grp.map((r) => r.name).filter(Boolean).map((s) => s.toLowerCase()));
@@ -169,8 +181,8 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       if (art) existedBefore.add(art.id);
       if (!art) {
         if (!name) warn(grp[0].row, `Artikel ${nr} heeft geen benaming`);
-        const r = db.prepare(`INSERT INTO articles (article_number, name, force_element, min_stock, unit, serial_tracked)
-          VALUES (?, ?, ?, ?, ?, ?)`).run(nr, name || nr, fe, Number.parseInt(minStock, 10) || 0, unit || 'st', hasSerials ? 1 : 0);
+        const r = db.prepare(`INSERT INTO articles (article_number, name, min_stock, unit, serial_tracked)
+          VALUES (?, ?, ?, ?, ?)`).run(nr, name || nr, Number.parseInt(minStock, 10) || 0, unit || 'st', hasSerials ? 1 : 0);
         const id = Number(r.lastInsertRowid);
         db.assignCode('articles', id);
         art = db.prepare('SELECT * FROM articles WHERE id = ?').get(id);
@@ -178,7 +190,6 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       } else {
         const upd = {
           name: name || art.name,
-          force_element: fe || art.force_element,
           min_stock: minStock ? Number.parseInt(minStock, 10) || 0 : art.min_stock,
           unit: unit || art.unit,
         };
@@ -188,8 +199,8 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
           if (bulk > 0) warn(grp[0].row, `Artikel ${nr} heeft al bulkvoorraad (${bulk}); serienummers worden naast die voorraad niet meegeteld. Corrigeer dit handmatig.`);
           else serialTracked = 1;
         }
-        db.prepare('UPDATE articles SET name = ?, force_element = ?, min_stock = ?, unit = ?, serial_tracked = ? WHERE id = ?')
-          .run(upd.name, upd.force_element, upd.min_stock, upd.unit, serialTracked, art.id);
+        db.prepare('UPDATE articles SET name = ?, min_stock = ?, unit = ?, serial_tracked = ? WHERE id = ?')
+          .run(upd.name, upd.min_stock, upd.unit, serialTracked, art.id);
         art = { ...art, ...upd, serial_tracked: serialTracked };
         stats.articlesUpdated++;
       }
@@ -197,6 +208,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
       for (const r of grp) {
         const serials = splitSerials(r.serial);
         const loc = locFor(r.location);
+        const fe = feFor(r.force_element);
         if (art.serial_tracked) {
           if (!serials.length) { stats.skipped++; warn(r.row, `Artikel ${nr} gebruikt serienummers, maar deze rij heeft er geen; overgeslagen`); continue; }
           const qty = Number.parseInt(r.quantity, 10);
@@ -204,9 +216,10 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
           for (const sn of serials) {
             const ex = db.prepare('SELECT id FROM serial_items WHERE article_id = ? AND serial_number = ?').get(art.id, sn);
             if (ex) { stats.skipped++; warn(r.row, `Serienummer ${sn} van ${nr} bestaat al; overgeslagen`); continue; }
-            const id = inv.createSerial(db, art.id, sn, loc);
-            inv.logMovement(db, { userId, type: 'import', articleId: art.id, serialItemId: id, toLocationId: loc, quantity: 1, note: `Excel-import rij ${r.row}` });
+            const id = inv.createSerial(db, art.id, sn, loc, fe);
+            inv.logMovement(db, { userId, type: 'import', articleId: art.id, serialItemId: id, toLocationId: loc, quantity: 1, feId: fe, note: `Excel-import rij ${r.row}` });
             stats.serialsCreated++;
+            countFe(r.force_element, 1);
           }
         } else {
           let qty = 1;
@@ -220,9 +233,10 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
             stats.existingAdded++;
             warn(r.row, `Artikel ${nr} bestond al; de aantallen uit het bestand worden opgeteld bij de huidige voorraad`);
           }
-          inv.setStock(db, art.id, loc, inv.stockQty(db, art.id, loc) + qty);
-          inv.logMovement(db, { userId, type: 'import', articleId: art.id, toLocationId: loc, quantity: qty, note: `Excel-import rij ${r.row}` });
+          inv.setStock(db, art.id, loc, fe, inv.stockQty(db, art.id, loc, fe) + qty);
+          inv.logMovement(db, { userId, type: 'import', articleId: art.id, toLocationId: loc, quantity: qty, feId: fe, note: `Excel-import rij ${r.row}` });
           stats.quantityAdded += qty;
+          countFe(r.force_element, qty);
         }
       }
     }
@@ -231,6 +245,7 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
     db.exec('ROLLBACK');
     throw e;
   }
+  stats.perFe = [...perFe].map(([name, units]) => ({ name, units })).sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
   return { stats, warnings, dryRun };
 }
 
@@ -245,16 +260,29 @@ function styleHeader(ws) {
 
 async function exportWorkbook(db, { includeHistory = true } = {}) {
   const paths = inv.locationPaths(db);
+  const fes = db.prepare('SELECT id, name FROM force_elements').all();
+  const feName = new Map([[0, ''], ...fes.map((f) => [f.id, f.name])]);
+  const byName = (x, y) => x.localeCompare(y, 'nl', { numeric: true });
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Warehouse-system';
   wb.created = new Date();
 
-  const arts = db.prepare(`SELECT a.*, ${inv.TOTAL_SQL} AS total FROM articles a ORDER BY a.force_element, a.article_number`).all();
+  // Voorraad per (artikel, locatie, force element): bulk en stuks op voorraad samen.
+  const bulk = db.prepare(`SELECT a.article_number, a.name, st.fe_id, st.location_id, st.quantity
+    FROM stock st JOIN articles a ON a.id = st.article_id`).all();
+  const sers = db.prepare(`SELECT a.article_number, a.name, s.fe_id, s.location_id, s.serial_number, s.status, s.issued_to
+    FROM serial_items s JOIN articles a ON a.id = s.article_id ORDER BY a.article_number, s.serial_number`).all();
+  const feOfArticle = new Map(); // artikelnummer -> Set(namen)
+  const note = (nr, fe) => { if (!feOfArticle.has(nr)) feOfArticle.set(nr, new Set()); if (fe) feOfArticle.get(nr).add(feName.get(fe)); };
+  bulk.forEach((r) => note(r.article_number, r.fe_id));
+  sers.filter((r) => r.status === 'op_voorraad').forEach((r) => note(r.article_number, r.fe_id));
+
+  const arts = db.prepare(`SELECT a.*, ${inv.TOTAL_SQL} AS total FROM articles a ORDER BY a.article_number`).all();
   const ws1 = wb.addWorksheet('Artikelen');
   ws1.columns = [
     { header: 'Artikelnummer', key: 'article_number', width: 18 },
     { header: 'Benaming', key: 'name', width: 40 },
-    { header: 'Force element', key: 'force_element', width: 18 },
+    { header: 'Force elements', key: 'fes', width: 30 },
     { header: 'Totaal', key: 'total', width: 10 },
     { header: 'Eenheid', key: 'unit', width: 9 },
     { header: 'Minimum', key: 'min_stock', width: 10 },
@@ -263,7 +291,8 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
     { header: 'QR-code', key: 'code', width: 10 },
   ];
   for (const a of arts) {
-    ws1.addRow({ ...a, serial: a.serial_tracked ? 'ja' : 'nee', below: a.min_stock > 0 && a.total < a.min_stock ? 'JA' : '' });
+    ws1.addRow({ ...a, fes: [...(feOfArticle.get(a.article_number) || [])].sort(byName).join(', '),
+      serial: a.serial_tracked ? 'ja' : 'nee', below: a.min_stock > 0 && a.total < a.min_stock ? 'JA' : '' });
   }
   styleHeader(ws1);
 
@@ -276,16 +305,36 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
     { header: 'Aantal', key: 'quantity', width: 10 },
     { header: 'Serienummer', key: 'serial_number', width: 22 },
   ];
-  const bulk = db.prepare(`SELECT a.article_number, a.name, a.force_element, st.location_id, st.quantity
-    FROM stock st JOIN articles a ON a.id = st.article_id ORDER BY a.article_number`).all();
-  const sers = db.prepare(`SELECT a.article_number, a.name, a.force_element, s.location_id, s.serial_number, s.status, s.issued_to
-    FROM serial_items s JOIN articles a ON a.id = s.article_id ORDER BY a.article_number, s.serial_number`).all();
   const rows2 = [
-    ...bulk.map((r) => ({ ...r, location: paths.get(r.location_id) || '' })),
-    ...sers.filter((s) => s.status === 'op_voorraad').map((r) => ({ ...r, quantity: 1, location: paths.get(r.location_id) || '' })),
-  ].sort((x, y) => x.article_number.localeCompare(y.article_number) || x.location.localeCompare(y.location));
+    ...bulk.map((r) => ({ ...r, force_element: feName.get(r.fe_id) || '', location: paths.get(r.location_id) || '' })),
+    ...sers.filter((s) => s.status === 'op_voorraad').map((r) => ({ ...r, force_element: feName.get(r.fe_id) || '', quantity: 1, location: paths.get(r.location_id) || '' })),
+  ].sort((x, y) => x.article_number.localeCompare(y.article_number) || byName(x.force_element, y.force_element) || byName(x.location, y.location));
   for (const r of rows2) ws2.addRow(r);
   styleHeader(ws2);
+
+  // Vergelijking: per artikel het aantal per force element naast elkaar.
+  const feCols = fes.slice().sort((a, b) => byName(a.name, b.name));
+  const hasNone = rows2.some((r) => !r.fe_id);
+  const ws6 = wb.addWorksheet('Per force element');
+  ws6.columns = [
+    { header: 'Artikelnummer', key: 'article_number', width: 18 },
+    { header: 'Benaming', key: 'name', width: 40 },
+    ...feCols.map((f) => ({ header: f.name, key: `fe${f.id}`, width: Math.max(10, f.name.length + 2) })),
+    ...(hasNone ? [{ header: '(geen)', key: 'fe0', width: 9 }] : []),
+    { header: 'Totaal', key: 'total', width: 9 },
+  ];
+  const matrix = new Map();
+  for (const r of rows2) {
+    if (!matrix.has(r.article_number)) matrix.set(r.article_number, { article_number: r.article_number, name: r.name, total: 0 });
+    const m = matrix.get(r.article_number);
+    m[`fe${r.fe_id}`] = (m[`fe${r.fe_id}`] || 0) + r.quantity;
+    m.total += r.quantity;
+  }
+  for (const m of [...matrix.values()].sort((x, y) => x.article_number.localeCompare(y.article_number))) {
+    for (const f of feCols) m[`fe${f.id}`] ??= 0;
+    ws6.addRow(m);
+  }
+  styleHeader(ws6);
 
   const ws3 = wb.addWorksheet('Serienummers');
   ws3.columns = [
@@ -297,7 +346,7 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
     { header: 'Locatie', key: 'location', width: 40 },
     { header: 'Uitgegeven aan', key: 'issued_to', width: 22 },
   ];
-  for (const r of sers) ws3.addRow({ ...r, status: r.status.replace('_', ' '), location: paths.get(r.location_id) || '' });
+  for (const r of sers) ws3.addRow({ ...r, force_element: feName.get(r.fe_id) || '', status: r.status.replace('_', ' '), location: paths.get(r.location_id) || '' });
   styleHeader(ws3);
 
   const ws4 = wb.addWorksheet('Locaties');
@@ -308,7 +357,7 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
     { header: 'Opmerking', key: 'notes', width: 30 },
   ];
   const locs = db.prepare('SELECT * FROM locations').all().map((l) => ({ ...l, path: paths.get(l.id) }));
-  locs.sort((a, b) => a.path.localeCompare(b.path, 'nl', { numeric: true }));
+  locs.sort((a, b) => byName(a.path, b.path));
   for (const l of locs) ws4.addRow(l);
   styleHeader(ws4);
 
@@ -320,6 +369,7 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
       { header: 'Artikelnummer', key: 'article_number', width: 18 },
       { header: 'Benaming', key: 'name', width: 35 },
       { header: 'Serienummer', key: 'serial_number', width: 20 },
+      { header: 'Force element', key: 'fe', width: 18 },
       { header: 'Van', key: 'from', width: 32 },
       { header: 'Naar', key: 'to', width: 32 },
       { header: 'Aantal', key: 'quantity', width: 9 },
@@ -330,7 +380,11 @@ async function exportWorkbook(db, { includeHistory = true } = {}) {
       FROM movements m LEFT JOIN articles a ON a.id = m.article_id
       LEFT JOIN serial_items s ON s.id = m.serial_item_id LEFT JOIN users u ON u.id = m.user_id
       ORDER BY m.id DESC LIMIT 50000`).all();
-    for (const h of hist) ws5.addRow({ ...h, from: paths.get(h.from_location_id) || '', to: paths.get(h.to_location_id) || '' });
+    for (const h of hist) {
+      const fe = feName.get(h.fe_id) || '';
+      ws5.addRow({ ...h, fe: h.to_fe_id != null ? `${fe || '(geen)'} → ${feName.get(h.to_fe_id) || '(geen)'}` : fe,
+        from: paths.get(h.from_location_id) || '', to: paths.get(h.to_location_id) || '' });
+    }
     styleHeader(ws5);
   }
 
@@ -362,6 +416,7 @@ async function templateWorkbook() {
     'Aantal: alleen voor artikelen zonder serienummer. Leeg = 1 per rij.',
     'Locatie: pad met / ertussen, bijv. "Stelling A / Plank 3 / Palletbox 2". Ontbrekende locaties worden aangemaakt. Leeg = "Nog in te delen".',
     'Minimum: minimumvoorraad voor een melding (optioneel).',
+    'Force element: de set materiaal waar de regel bij hoort. Hetzelfde artikelnummer mag bij meerdere force elements staan; de voorraad blijft per force element gescheiden. Nieuwe force elements worden aangemaakt.',
   ].forEach((t) => notes.addRow([t]));
   notes.getColumn(1).width = 120;
   return wb.xlsx.writeBuffer();

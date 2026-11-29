@@ -38,47 +38,82 @@ function getSerial(db, id) {
 
 function logMovement(db, m) {
   db.prepare(`INSERT INTO movements
-    (user_id, type, article_id, serial_item_id, from_location_id, to_location_id, quantity, note)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    (user_id, type, article_id, serial_item_id, from_location_id, to_location_id, quantity, fe_id, to_fe_id, note)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     m.userId ?? null, m.type, m.articleId ?? null, m.serialItemId ?? null,
-    m.fromLocationId ?? null, m.toLocationId ?? null, m.quantity ?? 0, m.note ?? '');
+    m.fromLocationId ?? null, m.toLocationId ?? null, m.quantity ?? 0, m.feId ?? 0,
+    m.toFeId != null && m.toFeId !== (m.feId ?? 0) ? m.toFeId : null, m.note ?? '');
 }
 
-function stockQty(db, articleId, locationId) {
-  const r = db.prepare('SELECT quantity FROM stock WHERE article_id = ? AND location_id = ?').get(articleId, locationId);
+// ---------------------------------------------------------------- force elements
+
+function feName(db, feId) {
+  if (!feId) return 'geen force element';
+  return db.prepare('SELECT name FROM force_elements WHERE id = ?').get(feId)?.name || `#${feId}`;
+}
+
+/** Controleer een force element-id (0 = geen) en geef het als getal terug. */
+function feIdOf(db, v) {
+  if (v === null || v === undefined || v === '' || Number(v) === 0) return 0;
+  const id = Number(v);
+  if (!Number.isInteger(id) || !db.prepare('SELECT 1 FROM force_elements WHERE id = ?').get(id)) throw bad('Force element niet gevonden');
+  return id;
+}
+
+/** Zoek een force element op naam; maak het aan als het nog niet bestaat. Leeg = 0. */
+function feByName(db, name, { create = true } = {}) {
+  const n = String(name || '').trim();
+  if (!n) return 0;
+  const r = db.prepare('SELECT id FROM force_elements WHERE name = ?').get(n);
+  if (r) return r.id;
+  if (!create) return null;
+  return Number(db.prepare('INSERT INTO force_elements (name) VALUES (?)').run(n).lastInsertRowid);
+}
+
+/** allowed = null (alles) of een Set met force element-id's waarin de gebruiker mag werken. */
+function checkFe(db, allowed, feId) {
+  if (!allowed || allowed.has(Number(feId))) return;
+  throw new HttpError(403, `Je mag niet werken in ${feId ? 'force element ' + feName(db, feId) : 'voorraad zonder force element'}`);
+}
+
+function stockQty(db, articleId, locationId, feId = 0) {
+  const r = db.prepare('SELECT quantity FROM stock WHERE article_id = ? AND location_id = ? AND fe_id = ?').get(articleId, locationId, feId);
   return r ? r.quantity : 0;
 }
 
-function setStock(db, articleId, locationId, qty) {
+function setStock(db, articleId, locationId, feId, qty) {
   if (qty <= 0) {
-    db.prepare('DELETE FROM stock WHERE article_id = ? AND location_id = ?').run(articleId, locationId);
+    db.prepare('DELETE FROM stock WHERE article_id = ? AND location_id = ? AND fe_id = ?').run(articleId, locationId, feId);
   } else {
-    db.prepare(`INSERT INTO stock (article_id, location_id, quantity) VALUES (?, ?, ?)
-      ON CONFLICT (article_id, location_id) DO UPDATE SET quantity = excluded.quantity`).run(articleId, locationId, qty);
+    db.prepare(`INSERT INTO stock (article_id, location_id, fe_id, quantity) VALUES (?, ?, ?, ?)
+      ON CONFLICT (article_id, location_id, fe_id) DO UPDATE SET quantity = excluded.quantity`).run(articleId, locationId, feId, qty);
   }
 }
 
-/** Maak een stuk met serienummer aan (of geef het bestaande terug). */
-function createSerial(db, articleId, serialNumber, locationId, status = 'op_voorraad') {
+/** Maak een stuk met serienummer aan. */
+function createSerial(db, articleId, serialNumber, locationId, feId = 0, status = 'op_voorraad') {
   const sn = String(serialNumber).trim();
   if (!sn) throw bad('Serienummer is leeg');
-  const r = db.prepare(`INSERT INTO serial_items (article_id, serial_number, location_id, status)
-    VALUES (?, ?, ?, ?)`).run(articleId, sn, locationId, status);
+  const r = db.prepare(`INSERT INTO serial_items (article_id, serial_number, location_id, fe_id, status)
+    VALUES (?, ?, ?, ?, ?)`).run(articleId, sn, locationId, feId, status);
   const id = Number(r.lastInsertRowid);
   db.assignCode('serial_items', id);
   return id;
 }
 
 // ---------------------------------------------------------------- mutaties
+// Elke mutatie werkt binnen één force element (feId, 0 = geen). allowed beperkt de gebruiker.
 
 /**
- * Ontvangst. Bulk: { articleId, locationId, quantity }.
- * Serie: { articleId, locationId, serials: ['SN1', ...] } — bestaande uitgegeven stuks komen retour.
+ * Ontvangst. Bulk: { articleId, locationId, feId, quantity }.
+ * Serie: { articleId, locationId, feId, serials: ['SN1', ...] } — bestaande uitgegeven stuks komen retour.
  */
-function receive(db, { articleId, locationId, quantity, serials, note, userId }) {
+function receive(db, { articleId, locationId, feId, quantity, serials, note, userId, allowed }) {
   return db.tx(() => {
     const a = getArticle(db, articleId);
     getLocation(db, locationId);
+    const fe = feIdOf(db, feId);
+    checkFe(db, allowed, fe);
     if (a.serial_tracked) {
       const list = (serials || []).map((s) => String(s).trim()).filter(Boolean);
       if (!list.length) throw bad('Geef minstens één serienummer op');
@@ -87,92 +122,103 @@ function receive(db, { articleId, locationId, quantity, serials, note, userId })
         const existing = db.prepare('SELECT * FROM serial_items WHERE article_id = ? AND serial_number = ?').get(a.id, sn);
         if (existing) {
           if (existing.status === 'op_voorraad') throw bad(`Serienummer ${sn} is al op voorraad`);
-          db.prepare("UPDATE serial_items SET status = 'op_voorraad', location_id = ?, issued_to = '' WHERE id = ?").run(locationId, existing.id);
-          logMovement(db, { userId, type: 'retour', articleId: a.id, serialItemId: existing.id, toLocationId: locationId, quantity: 1, note });
+          db.prepare("UPDATE serial_items SET status = 'op_voorraad', location_id = ?, fe_id = ?, issued_to = '' WHERE id = ?").run(locationId, fe, existing.id);
+          logMovement(db, { userId, type: 'retour', articleId: a.id, serialItemId: existing.id, toLocationId: locationId, quantity: 1, feId: fe, note });
           ids.push(existing.id);
         } else {
-          const id = createSerial(db, a.id, sn, locationId);
-          logMovement(db, { userId, type: 'ontvangst', articleId: a.id, serialItemId: id, toLocationId: locationId, quantity: 1, note });
+          const id = createSerial(db, a.id, sn, locationId, fe);
+          logMovement(db, { userId, type: 'ontvangst', articleId: a.id, serialItemId: id, toLocationId: locationId, quantity: 1, feId: fe, note });
           ids.push(id);
         }
       }
       return { serialItemIds: ids };
     }
     const qty = int(quantity, 'Aantal', { min: 1 });
-    setStock(db, a.id, locationId, stockQty(db, a.id, locationId) + qty);
-    logMovement(db, { userId, type: 'ontvangst', articleId: a.id, toLocationId: locationId, quantity: qty, note });
-    return { quantity: stockQty(db, a.id, locationId) };
+    setStock(db, a.id, locationId, fe, stockQty(db, a.id, locationId, fe) + qty);
+    logMovement(db, { userId, type: 'ontvangst', articleId: a.id, toLocationId: locationId, quantity: qty, feId: fe, note });
+    return { quantity: stockQty(db, a.id, locationId, fe) };
   });
 }
 
 /**
- * Verplaatsen. Bulk: { articleId, fromLocationId, toLocationId, quantity }.
- * Serie: { serialItemId, toLocationId }.
+ * Verplaatsen. Bulk: { articleId, fromLocationId, feId, toLocationId, toFeId?, quantity }.
+ * Serie: { serialItemId, toLocationId, toFeId? }.
+ * Met toFeId gaat het naar een ander force element (overdracht); de locatie mag dan gelijk blijven.
  */
-function move(db, { articleId, serialItemId, fromLocationId, toLocationId, quantity, note, userId }) {
+function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId, toFeId, quantity, note, userId, allowed }) {
   return db.tx(() => {
     getLocation(db, toLocationId);
     if (serialItemId) {
       const s = getSerial(db, serialItemId);
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
-      if (s.location_id === Number(toLocationId)) throw bad('Dit stuk ligt al op deze locatie');
-      db.prepare('UPDATE serial_items SET location_id = ? WHERE id = ?').run(toLocationId, s.id);
-      logMovement(db, { userId, type: 'verplaatsing', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, toLocationId, quantity: 1, note });
+      const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? s.fe_id : feIdOf(db, toFeId);
+      checkFe(db, allowed, s.fe_id); checkFe(db, allowed, tfe);
+      if (s.location_id === Number(toLocationId) && tfe === s.fe_id) throw bad('Dit stuk ligt al op deze locatie');
+      db.prepare('UPDATE serial_items SET location_id = ?, fe_id = ? WHERE id = ?').run(toLocationId, tfe, s.id);
+      logMovement(db, { userId, type: 'verplaatsing', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, toLocationId, quantity: 1, feId: s.fe_id, toFeId: tfe, note });
       return {};
     }
     const a = getArticle(db, articleId);
     if (a.serial_tracked) throw bad('Dit artikel heeft serienummers: scan of kies het serienummer');
     getLocation(db, fromLocationId);
-    if (Number(fromLocationId) === Number(toLocationId)) throw bad('Van- en naar-locatie zijn gelijk');
+    const fe = feIdOf(db, feId);
+    const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? fe : feIdOf(db, toFeId);
+    checkFe(db, allowed, fe); checkFe(db, allowed, tfe);
+    if (Number(fromLocationId) === Number(toLocationId) && fe === tfe) throw bad('Van- en naar-locatie zijn gelijk');
     const qty = int(quantity, 'Aantal', { min: 1 });
-    const have = stockQty(db, a.id, fromLocationId);
+    const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op de bronlocatie liggen er maar ${have}`);
-    setStock(db, a.id, fromLocationId, have - qty);
-    setStock(db, a.id, toLocationId, stockQty(db, a.id, toLocationId) + qty);
-    logMovement(db, { userId, type: 'verplaatsing', articleId: a.id, fromLocationId, toLocationId, quantity: qty, note });
+    setStock(db, a.id, fromLocationId, fe, have - qty);
+    setStock(db, a.id, toLocationId, tfe, stockQty(db, a.id, toLocationId, tfe) + qty);
+    logMovement(db, { userId, type: 'verplaatsing', articleId: a.id, fromLocationId, toLocationId, quantity: qty, feId: fe, toFeId: tfe, note });
     return {};
   });
 }
 
 /**
- * Uitgifte. Bulk: { articleId, fromLocationId, quantity }.
+ * Uitgifte. Bulk: { articleId, fromLocationId, feId, quantity }.
  * Serie: { serialItemId, issuedTo }.
  */
-function issue(db, { articleId, serialItemId, fromLocationId, quantity, issuedTo, note, userId }) {
+function issue(db, { articleId, serialItemId, fromLocationId, feId, quantity, issuedTo, note, userId, allowed }) {
   return db.tx(() => {
     const to = String(issuedTo || '').trim();
     const fullNote = [to && `Aan: ${to}`, note].filter(Boolean).join(' — ');
     if (serialItemId) {
       const s = getSerial(db, serialItemId);
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
+      checkFe(db, allowed, s.fe_id);
       db.prepare("UPDATE serial_items SET status = 'uitgegeven', location_id = NULL, issued_to = ? WHERE id = ?").run(to, s.id);
-      logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: 1, note: fullNote });
+      logMovement(db, { userId, type: 'uitgifte', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: 1, feId: s.fe_id, note: fullNote });
       return {};
     }
     const a = getArticle(db, articleId);
     if (a.serial_tracked) throw bad('Dit artikel heeft serienummers: scan of kies het serienummer');
     getLocation(db, fromLocationId);
+    const fe = feIdOf(db, feId);
+    checkFe(db, allowed, fe);
     const qty = int(quantity, 'Aantal', { min: 1 });
-    const have = stockQty(db, a.id, fromLocationId);
+    const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op deze locatie liggen er maar ${have}`);
-    setStock(db, a.id, fromLocationId, have - qty);
-    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, quantity: qty, note: fullNote });
+    setStock(db, a.id, fromLocationId, fe, have - qty);
+    logMovement(db, { userId, type: 'uitgifte', articleId: a.id, fromLocationId, quantity: qty, feId: fe, note: fullNote });
     return {};
   });
 }
 
-/** Telling: zet het aantal op een locatie op de getelde waarde. */
-function count(db, { articleId, locationId, countedQuantity, note, userId }) {
+/** Telling: zet het aantal op een locatie (binnen een force element) op de getelde waarde. */
+function count(db, { articleId, locationId, feId, countedQuantity, note, userId, allowed }) {
   return db.tx(() => {
     const a = getArticle(db, articleId);
     if (a.serial_tracked) throw bad('Tellen werkt per aantal; artikelen met serienummer controleer je per stuk');
     getLocation(db, locationId);
+    const fe = feIdOf(db, feId);
+    checkFe(db, allowed, fe);
     const counted = int(countedQuantity, 'Getelde aantal', { min: 0 });
-    const have = stockQty(db, a.id, locationId);
-    setStock(db, a.id, locationId, counted);
+    const have = stockQty(db, a.id, locationId, fe);
+    setStock(db, a.id, locationId, fe, counted);
     const diff = counted - have;
     logMovement(db, {
-      userId, type: 'telling', articleId: a.id, toLocationId: locationId, quantity: diff,
+      userId, type: 'telling', articleId: a.id, toLocationId: locationId, quantity: diff, feId: fe,
       note: [`Geteld: ${counted} (was ${have})`, note].filter(Boolean).join(' — '),
     });
     return { previous: have, counted, difference: diff };
@@ -180,11 +226,12 @@ function count(db, { articleId, locationId, countedQuantity, note, userId }) {
 }
 
 /** Afschrijven van een serie-stuk (kapot/verloren). */
-function writeOffSerial(db, { serialItemId, note, userId }) {
+function writeOffSerial(db, { serialItemId, note, userId, allowed }) {
   return db.tx(() => {
     const s = getSerial(db, serialItemId);
+    checkFe(db, allowed, s.fe_id);
     db.prepare("UPDATE serial_items SET status = 'afgeschreven', location_id = NULL WHERE id = ?").run(s.id);
-    logMovement(db, { userId, type: 'correctie', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: -1, note: note || 'Afgeschreven' });
+    logMovement(db, { userId, type: 'correctie', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, quantity: -1, feId: s.fe_id, note: note || 'Afgeschreven' });
     return {};
   });
 }
@@ -263,6 +310,7 @@ function resolveCode(db, raw) {
 module.exports = {
   HttpError, bad, notFound, int,
   getArticle, getLocation, getSerial, createSerial, logMovement, stockQty, setStock,
+  feName, feIdOf, feByName, checkFe,
   receive, move, issue, count, writeOffSerial,
   locationPaths, descendantIds, resolveCode, TOTAL_SQL,
   articleNumberOk, ARTICLE_NUMBER_PATTERN, ARTICLE_NUMBER_HINT,

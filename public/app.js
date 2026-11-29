@@ -105,6 +105,23 @@ const can = (role) => {
 };
 const MOVE_LABEL = { ontvangst: 'Ontvangst', verplaatsing: 'Verplaatst', uitgifte: 'Uitgifte', telling: 'Telling', correctie: 'Correctie', import: 'Import', retour: 'Retour' };
 const ROLE_LABEL = { admin: 'Admin (alles)', beheerder: 'Beheerder (artikelen, locaties, import)', gebruiker: 'Gebruiker (scannen en mutaties)', lezer: 'Lezer (alleen kijken)' };
+// Force elements: sets materiaal die bij elkaar horen. Id 0 = geen force element.
+let FES = null;
+async function loadFes(force) {
+  if (!FES || force) FES = (await GET('/force-elements')).rows;
+  return FES;
+}
+const feNameOf = (id) => (id ? FES?.find((f) => f.id === Number(id))?.name || `FE #${id}` : '');
+/** Mag de ingelogde gebruiker in dit force element werken? (null = geen beperking) */
+const canFe = (id) => !state.user?.fes || state.user.fes.includes(Number(id));
+const feBadge = (name, extra = '') => h('span', { class: `badge fe ${extra}` }, name || 'geen FE');
+/** Force elements waarin de gebruiker mag boeken, als opties voor een keuzelijst. */
+function feOptions() {
+  const list = (FES || []).filter((f) => canFe(f.id)).map((f) => ({ value: f.id, label: f.name }));
+  if (!state.user?.fes) list.push({ value: 0, label: '(geen force element)' });
+  return list;
+}
+
 const TYPE_ICON = { ruimte: '🏠', stelling: '🗄️', plank: '▤', palletbox: '📦', kast: '🚪', vak: '▫️', overig: '📍' };
 
 // ================================================================ dialoog
@@ -145,6 +162,11 @@ function formDialog(title, fields, onSave, saveText = 'Opslaan') {
       el = h('input', { type: 'checkbox', name: f.name, checked: !!f.value });
       inputs[f.name] = el;
       return h('label', { class: 'cb' }, el, f.label);
+    } else if (f.type === 'checks') {
+      const boxes = f.options.map((o) => h('input', { type: 'checkbox', value: o.value, checked: (f.value || []).map(String).includes(String(o.value)) }));
+      inputs[f.name] = { type: 'checks', get value() { return boxes.filter((b) => b.checked).map((b) => Number(b.value)); } };
+      return h('div', { class: 'f' }, h('span', { class: 'small muted' }, f.label),
+        h('div', { class: 'row', style: 'gap:4px 14px' }, f.options.map((o, i) => h('label', { class: 'cb' }, boxes[i], o.label))));
     } else if (f.type === 'textarea') {
       el = h('textarea', { name: f.name, placeholder: f.placeholder || '' }, f.value ?? '');
     } else {
@@ -297,6 +319,7 @@ const NAV = [
   { href: '#/scan', label: 'Scannen', ic: '⌖', cls: 'scan' },
   { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
   { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
+  { href: '#/fe', label: 'Force elements', ic: '◫', desktop: true },
   { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
   { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
   { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
@@ -386,12 +409,14 @@ function movementLine(m, { showArticle = true } = {}) {
   return h('a', { href: m.article_id ? `#/artikel/${m.article_id}` : '#/historie' },
     h('div', { class: 'main' },
       h('div', { class: 't' }, showArticle ? `${m.article_number || ''} ${m.article_name || ''}` : where || '—', m.serial_number ? h('span', { class: 'muted' }, ` · SN ${m.serial_number}`) : null),
-      h('div', { class: 's' }, h('span', { class: `badge ${kind}` }, MOVE_LABEL[m.type] || m.type), ' ', showArticle ? where : '', m.note ? ` · ${m.note}` : '', ` · ${m.username || '?'} · ${fmtDate(m.created_at)}`)),
+      h('div', { class: 's' }, h('span', { class: `badge ${kind}` }, MOVE_LABEL[m.type] || m.type), ' ',
+        m.fe || m.to_fe != null ? [feBadge(m.to_fe != null ? `${m.fe || 'geen'} → ${m.to_fe}` : m.fe), ' '] : null,
+        showArticle ? where : '', m.note ? ` · ${m.note}` : '', ` · ${m.username || '?'} · ${fmtDate(m.created_at)}`)),
     h('div', { class: 'q' }, qty));
 }
 
 route(/^#\/?$/, async () => {
-  const d = await GET('/dashboard');
+  const [d, fes] = await Promise.all([GET('/dashboard'), loadFes(true)]);
   const c = d.counts;
   put(main(), 
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overzicht'), h('a', { class: 'btn primary', href: '#/scan' }, '⌖ Scannen')),
@@ -402,9 +427,12 @@ route(/^#\/?$/, async () => {
       h('a', { class: 'tile', href: '#/locaties', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.locations), h('div', { class: 'l' }, 'locaties'))),
     h('h2', `Onder minimumvoorraad (${d.low.length})`),
     d.low.length ? h('div', { class: 'card tight list' }, d.low.map((a) => h('a', { href: `#/artikel/${a.id}` },
-      h('div', { class: 'main' }, h('div', { class: 't' }, `${a.article_number} · ${a.name}`), h('div', { class: 's' }, a.force_element || '')),
+      h('div', { class: 'main' }, h('div', { class: 't' }, `${a.article_number} · ${a.name}`), h('div', { class: 's' }, a.unit || '')),
       h('div', { class: 'q' }, h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`)))))
       : h('p', { class: 'muted' }, c.articles ? 'Alles is boven het minimum. Stel bij een artikel een minimum in om hier meldingen te krijgen.' : 'Nog geen artikelen. Begin met locaties aanmaken en daarna een Excel-import.'),
+    fes.length ? [h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Force elements'), h('a', { href: '#/fe', class: 'small' }, 'Vergelijken →')),
+      h('div', { class: 'grid' }, fes.map((f) => h('a', { class: 'tile', href: '#/fe', style: 'text-decoration:none;color:inherit' },
+        h('div', { class: 'n' }, f.units), h('div', { class: 'l' }, `${f.name} · ${f.articles} artikelen`))))] : null,
     h('h2', 'Laatste mutaties'),
     d.recent.length ? h('div', { class: 'card tight list' }, d.recent.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
     h('p', h('a', { href: '#/historie' }, 'Alle historie →')),
@@ -413,6 +441,7 @@ route(/^#\/?$/, async () => {
 
 route(/^#\/meer$/, async () => {
   put(main(), h('h1', 'Meer'), h('div', { class: 'card tight list' },
+    h('a', { href: '#/fe' }, h('div', { class: 'main t' }, '◫ Force elements vergelijken')),
     h('a', { href: '#/qr' }, h('div', { class: 'main t' }, '▦ QR-codes bekijken en printen')),
     h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
     h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
@@ -444,7 +473,7 @@ function locationSelect(onPick, { exclude } = {}) {
 const scanPage = { onScan: null, pending: null, pendingAction: null };
 
 route(/^#\/scan$/, async () => {
-  await loadLocations(true);
+  await Promise.all([loadLocations(true), loadFes(true)]);
   const flow = { stage: 'start' }; // start | article | location | action
   const codeInput = h('input', { placeholder: 'Scan of typ een code…', autocomplete: 'off', autocapitalize: 'characters', enterkeyhint: 'go' });
   const camBtn = h('button', { type: 'button' }, '📷 Camera');
@@ -492,10 +521,11 @@ route(/^#\/scan$/, async () => {
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { style: 'font-weight:700;font-size:1.1rem' }, a.name),
-          h('div', { class: 'muted small' }, `${a.article_number}${a.force_element ? ' · ' + a.force_element : ''} · `, h('span', { class: 'mono' }, a.code))),
+          h('div', { class: 'muted small' }, `${a.article_number} · `, h('span', { class: 'mono' }, a.code))),
         h('div', { class: 'right' }, h('div', { style: 'font-size:1.4rem;font-weight:700' }, a.total), h('div', { class: 'muted small' }, a.unit || 'st'))),
       a.min_stock > 0 && a.total < a.min_stock ? h('div', { class: 'notice err small' }, `Onder minimum (${a.min_stock})`) : null,
-      a.stock.length ? h('div', { class: 'small', style: 'margin-top:8px' }, a.stock.map((s) => h('div', { class: 'row' }, h('span', { class: 'grow' }, `📍 ${s.location}`), h('b', s.quantity))))
+      a.perFe.length > 1 ? h('div', { class: 'row small', style: 'margin-top:6px;gap:4px' }, a.perFe.map((f) => feBadge(`${f.fe || 'geen FE'}: ${f.quantity}`))) : null,
+      a.stock.length ? h('div', { class: 'small', style: 'margin-top:8px' }, a.stock.map((s) => h('div', { class: 'row' }, h('span', { class: 'grow' }, `📍 ${s.location} `, feBadge(s.fe)), h('b', s.quantity))))
         : h('div', { class: 'muted small', style: 'margin-top:8px' }, 'Niets op voorraad.'),
       h('div', { class: 'small', style: 'margin-top:6px' }, h('a', { href: `#/artikel/${a.id}` }, 'Details en historie →')));
   }
@@ -512,8 +542,8 @@ route(/^#\/scan$/, async () => {
     if (flow.stage === 'location') return drawLocation();
     if (flow.presetLocation && flow.article) {
       panel.append(h('div', { class: 'notice ok small row' },
-        h('span', { class: 'grow' }, `📍 Je werkt op ${flow.presetLocation.path}. Die locatie wordt voorgesteld bij de volgende actie.`),
-        h('button', { class: 'link', onclick: () => { flow.presetLocation = null; draw(); } }, 'Loslaten')));
+        h('span', { class: 'grow' }, `📍 Je werkt op ${flow.presetLocation.path}${flow.presetFe != null ? ` (${feNameOf(flow.presetFe) || 'geen force element'})` : ''}. Die wordt voorgesteld bij de volgende actie.`),
+        h('button', { class: 'link', onclick: () => { flow.presetLocation = null; flow.presetFe = null; draw(); } }, 'Loslaten')));
     }
     if (flow.article) panel.append(articleCard(flow.article));
     if (!flow.action) {
@@ -521,7 +551,7 @@ route(/^#\/scan$/, async () => {
       const a = flow.article;
       if (flow.serialId) {
         const s = a.serials.find((x) => x.id === flow.serialId);
-        panel.append(h('div', { class: 'notice ok' }, `Serienummer ${s.serial_number}: `, s.status === 'op_voorraad' ? `op ${s.location}` : s.status.replace('_', ' ') + (s.issued_to ? ` aan ${s.issued_to}` : '')));
+        panel.append(h('div', { class: 'notice ok' }, `Serienummer ${s.serial_number}: `, s.status === 'op_voorraad' ? [`op ${s.location} `, feBadge(s.fe)] : s.status.replace('_', ' ') + (s.issued_to ? ` aan ${s.issued_to}` : '')));
       }
       if (!can('gebruiker')) { panel.append(h('p', { class: 'muted' }, 'Je hebt alleen leesrechten.')); return; }
       panel.append(h('div', { class: 'actions' },
@@ -542,39 +572,65 @@ route(/^#\/scan$/, async () => {
     panel.append(h('div', { class: 'card' },
       h('div', { class: 'row' }, h('div', { class: 'grow', style: 'font-weight:700;font-size:1.1rem' }, `${TYPE_ICON[l.type] || ''} ${l.name}`), h('b', `${total} st`)),
       h('div', { class: 'muted small' }, l.path, ' · ', h('span', { class: 'mono' }, l.code)),
+      l.perFe.length > 1 ? h('div', { class: 'row small', style: 'margin-top:6px;gap:4px' }, l.perFe.map((f) => feBadge(`${f.fe || 'geen FE'}: ${f.quantity}`))) : null,
       l.bulk.length || l.serials.length ? h('div', { class: 'list', style: 'margin:8px -14px -14px' },
-        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, b.location_id !== l.id ? ` · 📍 ${b.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, b.quantity),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id, null, b.location_id) }, 'Kies') : null)),
-        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`, s.location_id !== l.id ? ` · 📍 ${s.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, '1'),
-          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id, s.location_id) }, 'Kies') : null)))
+        l.bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, ' ', feBadge(b.fe), b.location_id !== l.id ? ` 📍 ${b.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, b.quantity),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(b.article_id, null, b.location_id, b.fe_id) }, 'Kies') : null)),
+        l.serials.map((s) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number} `, feBadge(s.fe), s.location_id !== l.id ? ` 📍 ${s.location.slice(l.path.length + 3)}` : '')), h('div', { class: 'q' }, '1'),
+          can('gebruiker') ? h('button', { onclick: () => pickArticleFromLocation(s.article_id, s.id, s.location_id, s.fe_id) }, 'Kies') : null)))
         : h('p', { class: 'muted' }, 'Deze locatie is leeg.')));
     panel.append(h('p', { class: 'hint' }, 'Scan een artikel om het hier te ontvangen, of kies een artikel hierboven.'),
       h('div', { class: 'row' }, h('a', { class: 'btn', href: `#/locatie/${l.id}` }, 'Locatie openen'), h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
     flow.expect = 'start';
   }
 
-  async function pickArticleFromLocation(articleId, serialId, locId) {
+  async function pickArticleFromLocation(articleId, serialId, locId, feId) {
     const a = (await GET(`/articles/${articleId}`));
     const loc = locId && locId !== flow.location.id
       ? { id: locId, path: (allLocations || []).find((x) => x.id === locId)?.path || flow.location.path }
       : flow.location;
     reset();
-    flow.stage = 'article'; flow.article = a; flow.serialId = serialId || null; flow.presetLocation = loc;
+    flow.stage = 'article'; flow.article = a; flow.serialId = serialId || null; flow.presetLocation = loc; flow.presetFe = feId ?? null;
     draw();
   }
 
   // ---------- acties
+  /** Voorraadregels (locatie + force element) waarin de gebruiker mag werken. */
+  const myStock = (a) => a.stock.filter((s) => canFe(s.fe_id));
+  const fromOf = (s) => ({ id: s.location_id, path: s.location, fe_id: s.fe_id, fe: s.fe, quantity: s.quantity });
+
+  /** Beste voorstel voor het force element bij ontvangen/tellen. */
+  function defaultFe(a, locId) {
+    const opts = feOptions().map((o) => o.value);
+    if (flow.presetFe != null && opts.includes(flow.presetFe)) return flow.presetFe;
+    if (locId != null) {
+      const here = myStock(a).filter((s) => s.location_id === locId);
+      if (here.length === 1) return here[0].fe_id;
+    }
+    const mine = [...new Set(myStock(a).map((s) => s.fe_id))];
+    if (mine.length === 1) return mine[0];
+    if (opts.length === 1) return opts[0];
+    const last = store.get('lastfe', null);
+    return last != null && opts.includes(last) ? last : null;
+  }
+
   function startAction(action) {
     const a = flow.article;
     flow.action = action;
-    flow.from = flow.to = null; flow.qty = null;
-    flow.serials = flow.serialId ? [flow.serialId] : [];
+    flow.from = flow.to = null; flow.qty = null; flow.fe = null; flow.toFe = undefined; flow.fromLoc = null;
+    const scannedSn = flow.serialId ? a.serials.find((x) => x.id === flow.serialId) : null;
+    if (scannedSn && !canFe(scannedSn.fe_id) && action !== 'ontvangst') toast(`SN ${scannedSn.serial_number} hoort bij ${scannedSn.fe}; daarin mag je niet werken`, 'err');
+    flow.serials = scannedSn && canFe(scannedSn.fe_id) ? [scannedSn.id] : [];
     const preset = flow.presetLocation;
     if (action === 'ontvangst' || action === 'telling') {
       if (preset) flow.to = preset;
+      flow.fe = defaultFe(a, flow.to?.id);
     } else if (!a.serial_tracked) {
-      if (preset && a.stock.some((s) => s.location_id === preset.id)) flow.from = { id: preset.id, path: preset.path };
-      else if (a.stock.length === 1) flow.from = { id: a.stock[0].location_id, path: a.stock[0].location };
+      const mine = myStock(a);
+      const atPreset = preset ? mine.filter((s) => s.location_id === preset.id && (flow.presetFe == null || s.fe_id === flow.presetFe)) : [];
+      if (atPreset.length === 1) flow.from = fromOf(atPreset[0]);
+      else if (atPreset.length > 1) flow.fromLoc = preset.id;
+      else if (mine.length === 1) flow.from = fromOf(mine[0]);
     }
     draw();
   }
@@ -609,24 +665,49 @@ route(/^#\/scan$/, async () => {
 
     // Bronlocatie kiezen uit de huidige voorraad
     const fromStep = () => {
-      if (flow.from) { box.append(stepEl(n++, 'done', `Van: ${flow.from.path}`, h('button', { class: 'link', onclick: () => { flow.from = null; draw(); } }, 'wijzigen'))); return; }
-      if (!a.stock.length) { box.append(h('div', { class: 'notice err' }, 'Er ligt niets op voorraad.')); ready = false; return; }
+      if (flow.from) { box.append(stepEl(n++, 'done', [`Van: ${flow.from.path} `, feBadge(flow.from.fe)], h('button', { class: 'link', onclick: () => { flow.from = null; flow.fromLoc = null; draw(); } }, 'wijzigen'))); return; }
+      const mine = myStock(a);
+      if (!mine.length) { box.append(h('div', { class: 'notice err' }, a.stock.length ? 'Dit artikel ligt alleen in force elements waarin je niet mag werken.' : 'Er ligt niets op voorraad.')); ready = false; return; }
+      const list = flow.fromLoc ? mine.filter((s) => s.location_id === flow.fromLoc) : mine;
       flow.expect = 'location'; flow.expectKey = 'from'; flow.locPrompt = 'Scan de locatie waar je het weghaalt, of kies hieronder.';
-      box.append(stepEl(n++, 'cur', 'Van welke locatie?', h('div', { class: 'pick' }, a.stock.map((s) =>
-        h('button', { onclick: () => { flow.from = { id: s.location_id, path: s.location }; draw(); } }, h('span', s.location), h('b', s.quantity))))));
+      box.append(stepEl(n++, 'cur', flow.fromLoc ? 'Van welk force element?' : 'Van welke locatie?', h('div', { class: 'pick' }, list.map((s) =>
+        h('button', { onclick: () => { flow.from = fromOf(s); draw(); } }, h('span', s.location, ' ', feBadge(s.fe)), h('b', s.quantity))))));
       ready = false;
+    };
+
+    // Force element kiezen (ontvangen, tellen)
+    const feStep = () => {
+      const opts = feOptions();
+      if (!opts.length) { box.append(h('div', { class: 'notice err' }, 'Je mag in geen enkel force element boeken.')); ready = false; return; }
+      if (!ready) { box.append(stepEl(n++, '', 'Force element')); return; }
+      const sel = h('select', { onchange: () => { flow.fe = sel.value === '' ? null : Number(sel.value); store.set('lastfe', flow.fe); draw(); } },
+        flow.fe == null ? h('option', { value: '', selected: true }, '— kies —') : null,
+        opts.map((o) => h('option', { value: o.value, selected: o.value === flow.fe }, o.label)));
+      box.append(stepEl(n++, flow.fe == null ? 'cur' : 'done', 'Force element', sel));
+      if (flow.fe == null) ready = false;
+    };
+
+    // Optioneel: naar een ander force element (overdracht)
+    const toFeStep = (currentFe) => {
+      if (!ready || !(FES || []).length) return;
+      const opts = feOptions().filter((o) => o.value !== currentFe);
+      if (!opts.length) return;
+      const sel = h('select', { onchange: () => { flow.toFe = sel.value === '' ? undefined : Number(sel.value); draw(); } },
+        h('option', { value: '' }, `Zelfde force element${currentFe != null ? ` (${feNameOf(currentFe) || 'geen'})` : ''}`),
+        opts.map((o) => h('option', { value: o.value, selected: o.value === flow.toFe }, `Overdragen aan ${o.label}`)));
+      box.append(h('div', { class: 'small', style: 'margin:6px 0 0 36px' }, sel));
     };
 
     // Serienummers kiezen
     const serialStep = (multi) => {
-      const avail = a.serials.filter((s) => s.status === 'op_voorraad');
+      const avail = a.serials.filter((s) => s.status === 'op_voorraad' && canFe(s.fe_id));
       const chosen = flow.serials;
       if (ready) {
         flow.expect = 'serial';
         const pick = h('div', { class: 'pick' }, avail.map((s) => h('button', {
           class: chosen.includes(s.id) ? 'sel' : '',
           onclick: () => { flow.serials = multi ? (chosen.includes(s.id) ? chosen.filter((x) => x !== s.id) : [...chosen, s.id]) : [s.id]; draw(); },
-        }, h('span', `SN ${s.serial_number}`), h('span', { class: 'muted small' }, s.location))));
+        }, h('span', `SN ${s.serial_number}`), h('span', { class: 'muted small' }, s.location, ' ', feBadge(s.fe)))));
         box.append(stepEl(n++, chosen.length ? 'done' : 'cur', chosen.length ? `Serienummer${chosen.length > 1 ? 's' : ''}: ${chosen.length} gekozen` : 'Welk serienummer?',
           avail.length ? h('div', h('div', { class: 'hint' }, 'Scan het serienummer-label of tik het aan.'), pick) : h('div', { class: 'notice err' }, 'Geen stuks op voorraad.')));
       }
@@ -655,20 +736,26 @@ route(/^#\/scan$/, async () => {
 
     if (act === 'ontvangst') {
       locStep('to', 'Op welke locatie?', 'Scan de locatie waar je het neerlegt.');
+      feStep();
       if (a.serial_tracked) {
         if (ready) { flow.expect = 'serialtext'; box.append(stepEl(n++, 'cur', 'Serienummers', h('div', h('div', { class: 'hint' }, 'Nieuwe serienummers typen of scannen. Een eerder uitgegeven nummer komt retour.'), serialText))); }
         else box.append(stepEl(n++, '', 'Serienummers'));
       } else qtyStep('Aantal', null, 1);
     } else if (act === 'verplaatsing') {
       if (a.serial_tracked) serialStep(true); else fromStep();
-      if (!a.serial_tracked) qtyStep('Aantal', flow.from ? a.stock.find((s) => s.location_id === flow.from.id)?.quantity : null, 1);
-      locStep('to', 'Naar welke locatie?', 'Scan de nieuwe locatie.', flow.from?.id);
+      if (!a.serial_tracked) qtyStep('Aantal', flow.from ? flow.from.quantity : null, 1);
+      const selFe = a.serial_tracked ? (flow.serials.length ? a.serials.find((x) => x.id === flow.serials[0])?.fe_id : null) : flow.from?.fe_id;
+      toFeStep(selFe);
+      const transfer = flow.toFe !== undefined;
+      locStep('to', 'Naar welke locatie?', transfer ? 'Scan de nieuwe locatie (of dezelfde als je alleen overdraagt).' : 'Scan de nieuwe locatie.', transfer ? undefined : flow.from?.id);
     } else if (act === 'uitgifte') {
-      if (a.serial_tracked) serialStep(true); else { fromStep(); qtyStep('Aantal', flow.from ? a.stock.find((s) => s.location_id === flow.from.id)?.quantity : null, 1); }
+      if (a.serial_tracked) serialStep(true); else { fromStep(); qtyStep('Aantal', flow.from ? flow.from.quantity : null, 1); }
       if (ready) box.append(stepEl(n++, 'cur', 'Aan wie?', issued));
     } else if (act === 'telling') {
       locStep('to', 'Welke locatie tel je?', 'Scan de locatie die je telt.');
-      const cur = flow.to ? (a.stock.find((s) => s.location_id === flow.to.id)?.quantity ?? 0) : null;
+      if (flow.to && flow.fe == null) flow.fe = defaultFe(a, flow.to.id);
+      feStep();
+      const cur = flow.to && flow.fe != null ? (a.stock.find((s) => s.location_id === flow.to.id && s.fe_id === flow.fe)?.quantity ?? 0) : null;
       qtyStep(cur != null ? `Getelde aantal (systeem: ${cur})` : 'Getelde aantal', null, cur ?? '');
     }
 
@@ -687,24 +774,24 @@ route(/^#\/scan$/, async () => {
     try {
       const base = { articleId: a.id, note: flow.note || '' };
       if (act === 'ontvangst') {
-        if (a.serial_tracked) await POST('/actions/receive', { ...base, locationId: flow.to.id, serials: flow.serialText || '' });
-        else await POST('/actions/receive', { ...base, locationId: flow.to.id, quantity: +flow.qty });
+        if (a.serial_tracked) await POST('/actions/receive', { ...base, locationId: flow.to.id, feId: flow.fe, serials: flow.serialText || '' });
+        else await POST('/actions/receive', { ...base, locationId: flow.to.id, feId: flow.fe, quantity: +flow.qty });
       } else if (act === 'verplaatsing') {
-        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/move', { ...base, serialItemId: sid, toLocationId: flow.to.id });
-        else await POST('/actions/move', { ...base, fromLocationId: flow.from.id, toLocationId: flow.to.id, quantity: +flow.qty });
+        if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/move', { ...base, serialItemId: sid, toLocationId: flow.to.id, toFeId: flow.toFe });
+        else await POST('/actions/move', { ...base, fromLocationId: flow.from.id, feId: flow.from.fe_id, toLocationId: flow.to.id, toFeId: flow.toFe, quantity: +flow.qty });
       } else if (act === 'uitgifte') {
         if (a.serial_tracked) for (const sid of flow.serials) await POST('/actions/issue', { ...base, serialItemId: sid, issuedTo: flow.issuedTo || '' });
-        else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
+        else await POST('/actions/issue', { ...base, fromLocationId: flow.from.id, feId: flow.from.fe_id, quantity: +flow.qty, issuedTo: flow.issuedTo || '' });
       } else if (act === 'telling') {
-        const r = await POST('/actions/count', { ...base, locationId: flow.to.id, countedQuantity: +flow.qty });
+        const r = await POST('/actions/count', { ...base, locationId: flow.to.id, feId: flow.fe, countedQuantity: +flow.qty });
         flow.countMsg = r.difference === 0 ? 'Telling klopt' : `Telling opgeslagen, verschil ${r.difference > 0 ? '+' : ''}${r.difference}`;
       }
       feedback(true);
       const msg = flow.countMsg || `${MOVE_LABEL[act]} opgeslagen`;
       const fresh = await GET(`/articles/${a.id}`);
-      const keepLoc = flow.presetLocation;
+      const keepLoc = flow.presetLocation; const keepFe = flow.presetFe;
       reset(msg);
-      flow.stage = 'article'; flow.article = fresh; flow.presetLocation = keepLoc;
+      flow.stage = 'article'; flow.article = fresh; flow.presetLocation = keepLoc; flow.presetFe = keepFe;
       draw();
     } catch (e) {
       feedback(false); toast(e.message, 'err'); btn.disabled = false;
@@ -730,9 +817,16 @@ route(/^#\/scan$/, async () => {
     if (hit.type === 'location') {
       const loc = { id: hit.location.id, path: hit.location.path };
       if (flow.expect === 'location') {
-        if (flow.expectKey === 'to' && flow.from && flow.from.id === loc.id) { toast('Dat is dezelfde locatie', 'err'); return; }
-        if (flow.expectKey === 'from' && !flow.article.stock.some((s) => s.location_id === loc.id)) { toast('Hier ligt dit artikel niet', 'err'); return; }
-        flow[flow.expectKey] = loc; draw(); return;
+        if (flow.expectKey === 'to' && flow.from && flow.from.id === loc.id && flow.toFe === undefined) { toast('Dat is dezelfde locatie', 'err'); return; }
+        if (flow.expectKey === 'from') {
+          const here = myStock(flow.article).filter((s) => s.location_id === loc.id);
+          if (!here.length) { toast('Hier ligt dit artikel niet', 'err'); return; }
+          if (here.length === 1) flow.from = fromOf(here[0]); else flow.fromLoc = loc.id;
+          draw(); return;
+        }
+        flow[flow.expectKey] = loc;
+        if (flow.expectKey === 'to' && flow.action === 'telling') flow.fe = null;
+        draw(); return;
       }
       if (flow.action) { toast('Deze stap verwacht geen locatie', 'err'); return; }
       reset(); flow.stage = 'location'; flow.location = hit.location; draw(); return;
@@ -749,13 +843,15 @@ route(/^#\/scan$/, async () => {
     if (flow.action && serialId && flow.article?.id === article.id && ['verplaatsing', 'uitgifte'].includes(flow.action)) {
       const s = article.serials.find((x) => x.id === serialId);
       if (s.status !== 'op_voorraad') { toast(`SN ${s.serial_number} is niet op voorraad`, 'err'); return; }
+      if (!canFe(s.fe_id)) { toast(`SN ${s.serial_number} hoort bij ${s.fe}; daarin mag je niet werken`, 'err'); return; }
       if (!flow.serials.includes(serialId)) flow.serials.push(serialId);
       draw(); return;
     }
     // Locatie gescand en daarna artikel: direct ontvangen-op-locatie aanbieden
     const pl = flow.stage === 'location' ? { id: flow.location.id, path: flow.location.path } : (flow.action ? null : flow.presetLocation);
+    const pfe = flow.stage === 'location' || flow.action ? null : flow.presetFe;
     reset();
-    flow.stage = 'article'; flow.article = article; flow.serialId = serialId; flow.presetLocation = pl;
+    flow.stage = 'article'; flow.article = article; flow.serialId = serialId; flow.presetLocation = pl; flow.presetFe = pfe ?? null;
     draw();
   };
 
@@ -779,9 +875,13 @@ route(/^#\/scan$/, async () => {
 
 // ================================================================ artikelen
 route(/^#\/artikelen$/, async () => {
-  const fes = await GET('/force-elements');
-  const q = h('input', { type: 'search', placeholder: 'Zoek op nummer, naam of serienummer…', value: store.get('artq', '') });
-  const fe = h('select', h('option', { value: '' }, 'Alle force elements'), fes.map((f) => h('option', { value: f.name, selected: f.name === store.get('artfe', '') }, `${f.name} (${f.n})`)));
+  const { rows: fes, none } = await GET('/force-elements');
+  FES = fes;
+  const q = h('input', { type: 'search', placeholder: 'Zoek op nummer, naam, serienummer of force element…', value: store.get('artq', '') });
+  const savedFe = String(store.get('artfe', ''));
+  const fe = h('select', h('option', { value: '' }, 'Alle force elements'),
+    fes.map((f) => h('option', { value: f.id, selected: String(f.id) === savedFe }, `${f.name} (${f.articles})`)),
+    none.articles ? h('option', { value: 0, selected: savedFe === '0' }, `Zonder force element (${none.articles})`) : null);
   const low = h('input', { type: 'checkbox' });
   const listEl = h('div', { class: 'card tight' });
   const info = h('span', { class: 'muted small' });
@@ -801,12 +901,13 @@ route(/^#\/artikelen$/, async () => {
     info.textContent = `${total} artikel${total === 1 ? '' : 'en'}`;
     const tbl = h('table', h('thead', h('tr',
       h('th', { style: 'width:34px' }, h('input', { type: 'checkbox', title: 'Alles selecteren', onchange: (e) => { rows.forEach((a) => e.target.checked ? selected.add(a.id) : selected.delete(a.id)); load(false); } })),
-      h('th', 'Artikel'), h('th', { class: 'hide-sm' }, 'Force element'), h('th', { class: 'right' }, 'Voorraad'))),
+      h('th', 'Artikel'), h('th', { class: 'hide-sm' }, 'Force elements'), h('th', { class: 'right' }, fe.value !== '' ? 'In FE / totaal' : 'Voorraad'))),
     h('tbody', rows.map((a) => h('tr', { class: 'click', onclick: (e) => { if (e.target.type !== 'checkbox') go(`#/artikel/${a.id}`); } },
       h('td', h('input', { type: 'checkbox', checked: selected.has(a.id), onchange: (e) => { e.target.checked ? selected.add(a.id) : selected.delete(a.id); updateSel(); } })),
       h('td', h('div', { style: 'font-weight:600' }, a.name), h('div', { class: 'muted small' }, a.article_number, a.serial_tracked ? ' · SN' : '', a.location_count > 1 ? ` · ${a.location_count} locaties` : '')),
-      h('td', { class: 'small' }, a.force_element),
-      h('td', { class: 'right nowrap' }, a.min_stock > 0 && a.total < a.min_stock ? h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`) : h('b', a.total))))));
+      h('td', { class: 'small' }, a.fes || ''),
+      h('td', { class: 'right nowrap' }, a.fe_total != null ? h('span', h('b', a.fe_total), h('span', { class: 'muted' }, ` / ${a.total}`))
+        : a.min_stock > 0 && a.total < a.min_stock ? h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`) : h('b', a.total))))));
     put(listEl, h('div', { class: 'tablewrap' }, tbl),
       rows.length < total ? h('div', { class: 'pager' }, h('button', { onclick: () => load(true) }, `Meer laden (${total - rows.length})`)) : null,
       !rows.length ? h('p', { class: 'center muted', style: 'padding:16px' }, 'Geen artikelen gevonden.') : null);
@@ -840,14 +941,10 @@ function articleNumberOk(nr) {
 }
 
 async function editArticle(a) {
-  const fes = await GET('/force-elements');
-  const dl = h('datalist', { id: 'fe-list' }, fes.map((f) => h('option', { value: f.name })));
   let oddConfirmed = null;
-  document.body.append(dl);
   formDialog(a ? 'Artikel bewerken' : 'Nieuw artikel', [
     { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true, inputmode: 'numeric', hint: state.user?.articleNumber?.hint || '' },
     { name: 'name', label: 'Benaming', value: a?.name, required: true },
-    { name: 'force_element', label: 'Force element (groep)', value: a?.force_element },
     { name: 'unit', label: 'Eenheid', value: a?.unit || 'st' },
     { name: 'min_stock', label: 'Minimumvoorraad (0 = geen melding)', type: 'number', value: a?.min_stock ?? 0, inputmode: 'numeric' },
     { name: 'serial_tracked', label: 'Volgen per serienummer', type: 'checkbox', value: a?.serial_tracked },
@@ -862,7 +959,7 @@ async function editArticle(a) {
     if (a) { await PUT(`/articles/${a.id}`, v); toast('Opgeslagen', 'ok'); render(); }
     else { const r = await POST('/articles', v); toast('Artikel aangemaakt', 'ok'); go(`#/artikel/${r.id}`); }
   });
-  $('#dialog input[name=force_element]')?.setAttribute('list', 'fe-list');
+  $('#dialog .db').append(h('p', { class: 'hint small' }, 'Het force element kies je per voorraad: bij ontvangen, tellen of in de Excel-import. Zo kan hetzelfde artikel in meerdere force elements liggen.'));
 }
 
 route(/^#\/artikel\/(\d+)$/, async (id) => {
@@ -881,7 +978,7 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
       h('button', { onclick: () => labelDialog('articles', { ids: a.id }, 1) }, '🏷️ Label')),
     h('div', { class: 'card detailcard' }, qrBox(a.code, 120), h('div', { class: 'formgrid small grow' },
       h('div', h('div', { class: 'muted' }, 'Artikelnummer'), h('b', a.article_number)),
-      h('div', h('div', { class: 'muted' }, 'Force element'), h('b', a.force_element || '—')),
+      h('div', h('div', { class: 'muted' }, 'Force elements'), a.perFe.length ? h('div', { class: 'row', style: 'gap:4px' }, a.perFe.map((f) => feBadge(`${f.fe || 'geen FE'}: ${f.quantity}`))) : h('b', '—')),
       h('div', h('div', { class: 'muted' }, 'Totaal op voorraad'), h('b', `${a.total} ${a.unit}`), a.min_stock > 0 ? h('span', { class: `badge ${a.total < a.min_stock ? 'err' : 'ok'}`, style: 'margin-left:6px' }, `min ${a.min_stock}`) : null),
       h('div', h('div', { class: 'muted' }, 'QR-code'), h('b', { class: 'mono' }, a.code), a.serial_tracked ? h('span', { class: 'badge', style: 'margin-left:6px' }, 'serienummers') : null)),
       a.description ? h('p', { class: 'small' }, a.description) : null),
@@ -891,14 +988,14 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
       h('button', { onclick: () => gotoScan('uitgifte') }, '⬆️ Uitgeven'),
       a.serial_tracked ? null : h('button', { onclick: () => gotoScan('telling') }, '🔢 Tellen')) : null,
     h('h2', 'Locaties'),
-    a.stock.length ? h('div', { class: 'card tight list' }, a.stock.map((s) => h('a', { href: `#/locatie/${s.location_id}` }, h('div', { class: 'main t' }, `📍 ${s.location}`), h('div', { class: 'q' }, s.quantity))))
+    a.stock.length ? h('div', { class: 'card tight list' }, a.stock.map((s) => h('a', { href: `#/locatie/${s.location_id}` }, h('div', { class: 'main t' }, `📍 ${s.location} `, feBadge(s.fe)), h('div', { class: 'q' }, s.quantity))))
       : h('p', { class: 'muted' }, 'Niets op voorraad.'),
     a.serial_tracked ? [
       h('div', { class: 'row' }, h('h2', { class: 'grow' }, `Serienummers (${inStock.length} op voorraad)`),
         a.serials.length ? h('button', { onclick: () => labelDialog('serials', { article: a.id }, a.serials.filter((s) => s.status !== 'afgeschreven').length) }, '🏷️ Serie-labels') : null),
       h('div', { class: 'card tight list' }, [...inStock, ...other].map((s) => h('div', { class: 'item' },
         h('div', { class: 'main' }, h('div', { class: 't mono' }, s.serial_number), h('div', { class: 's' },
-          s.status === 'op_voorraad' ? `📍 ${s.location}` : `${s.status.replace('_', ' ')}${s.issued_to ? ' aan ' + s.issued_to : ''}`, s.notes ? ` · ${s.notes}` : '')),
+          s.status === 'op_voorraad' ? `📍 ${s.location} ` : `${s.status.replace('_', ' ')}${s.issued_to ? ' aan ' + s.issued_to : ''} `, feBadge(s.fe), s.notes ? ` · ${s.notes}` : '')),
         h('span', { class: `badge ${s.status === 'op_voorraad' ? 'ok' : s.status === 'uitgegeven' ? 'warn' : 'err'}` }, s.status.replace('_', ' ')),
         can('beheerder') ? h('button', { class: 'link', title: 'Bewerken', onclick: () => editSerial(s) }, '✏️') : null))),
       !a.serials.length ? h('p', { class: 'muted' }, 'Nog geen serienummers.') : null,
@@ -1022,9 +1119,10 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
       } }, 'Verwijderen')) : null,
     l.children.length ? [h('h2', 'Sublocaties'), h('div', { class: 'card tight list' }, l.children.map((c) => h('a', { href: `#/locatie/${c.id}` }, h('div', { class: 'main t' }, `${TYPE_ICON[c.type] || ''} ${c.name}`), h('span', { class: 'muted small mono' }, c.code))))] : null,
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Inhoud'), l.children.length ? h('label', { class: 'cb small' }, rec, 'incl. sublocaties') : null),
+    l.perFe.length ? h('div', { class: 'row', style: 'gap:4px;margin-bottom:8px' }, l.perFe.map((f) => feBadge(`${f.fe || 'geen FE'}: ${f.quantity}`))) : null,
     l.bulk.length || l.serials.length ? h('div', { class: 'card tight list' },
-      l.bulk.map((b) => h('a', { href: `#/artikel/${b.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, b.force_element ? ` · ${b.force_element}` : '', showLoc ? ` · 📍 ${b.location}` : '')), h('div', { class: 'q' }, `${b.quantity} ${b.unit}`))),
-      l.serials.map((s) => h('a', { href: `#/artikel/${s.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number}`, showLoc ? ` · 📍 ${s.location}` : '')), h('div', { class: 'q' }, '1'))))
+      l.bulk.map((b) => h('a', { href: `#/artikel/${b.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, b.article_number, ' ', feBadge(b.fe), showLoc ? ` 📍 ${b.location}` : '')), h('div', { class: 'q' }, `${b.quantity} ${b.unit}`))),
+      l.serials.map((s) => h('a', { href: `#/artikel/${s.article_id}` }, h('div', { class: 'main' }, h('div', { class: 't' }, s.name), h('div', { class: 's' }, `${s.article_number} · SN ${s.serial_number} `, feBadge(s.fe), showLoc ? ` 📍 ${s.location}` : '')), h('div', { class: 'q' }, '1'))))
       : h('p', { class: 'muted' }, 'Leeg.'),
     h('h2', 'Historie'),
     hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
@@ -1054,7 +1152,7 @@ route(/^#\/qr$/, async () => {
       items = rows.map((l) => ({ code: l.code, title: l.name, sub: l.path.includes(' › ') ? l.path.slice(0, l.path.lastIndexOf(' › ')) : l.type, href: `#/locatie/${l.id}` }));
     } else {
       const r = await GET('/articles?limit=500');
-      items = r.rows.map((a) => ({ code: a.code, title: a.name, sub: `${a.article_number}${a.force_element ? ' · ' + a.force_element : ''}`, href: `#/artikel/${a.id}` }));
+      items = r.rows.map((a) => ({ code: a.code, title: a.name, sub: `${a.article_number}${a.fes ? ' · ' + a.fes : ''}`, href: `#/artikel/${a.id}` }));
     }
     drawGrid();
   };
@@ -1065,22 +1163,98 @@ route(/^#\/qr$/, async () => {
   load(tab);
 });
 
+// ================================================================ force elements
+async function editFe(f) {
+  formDialog(f ? `Force element ${f.name}` : 'Nieuw force element', [
+    { name: 'name', label: 'Naam', value: f?.name, placeholder: 'bijv. FE Alpha' },
+    { name: 'notes', label: 'Opmerking', type: 'textarea', value: f?.notes },
+  ], async (v) => {
+    if (f) await PUT(`/force-elements/${f.id}`, v); else await POST('/force-elements', v);
+    toast('Opgeslagen', 'ok'); FES = null; render();
+  });
+  if (f && !f.units && !f.issued) {
+    $('#dialog .df').prepend(h('button', { class: 'danger', onclick: async () => {
+      closeDialog();
+      if (!(await confirmDialog('Verwijderen', `Force element ${f.name} verwijderen?`, 'Verwijderen'))) return;
+      try { await DEL(`/force-elements/${f.id}`); FES = null; toast('Verwijderd', 'ok'); render(); } catch (e) { toast(e.message, 'err'); }
+    } }, 'Verwijderen'));
+  }
+}
+
+route(/^#\/fe$/, async () => {
+  const { rows: fes, none } = await GET('/force-elements');
+  FES = fes;
+  const chosen = new Set(store.get('fecmp', fes.map((f) => f.id)).filter((id) => fes.some((f) => f.id === id)));
+  if (!chosen.size) fes.forEach((f) => chosen.add(f.id));
+  const onlyDiff = h('input', { type: 'checkbox', checked: store.get('fediff', false) });
+  const q = h('input', { type: 'search', placeholder: 'Zoek artikel…' });
+  const out = h('div');
+  let data = null;
+
+  const draw = () => {
+    if (!data) return;
+    const t = q.value.toLowerCase();
+    const rows = data.rows.filter((r) => (!onlyDiff.checked || r.max !== r.min) && (!t || `${r.article_number} ${r.name}`.toLowerCase().includes(t)));
+    const missing = (r, id) => r.max - r.q[id];
+    put(out,
+      h('p', { class: 'small muted' }, `${data.rows.length} artikelen, waarvan ${data.differences} met verschillen tussen de gekozen force elements.`),
+      rows.length ? h('div', { class: 'card tight tablewrap' }, h('table',
+        h('thead', h('tr', h('th', 'Artikel'), data.fes.map((f) => h('th', { class: 'right' }, f.name)))),
+        h('tbody', rows.slice(0, 1000).map((r) => h('tr', { class: 'click', onclick: () => go(`#/artikel/${r.id}`) },
+          h('td', h('div', { style: 'font-weight:600' }, r.name), h('div', { class: 'muted small' }, r.article_number)),
+          data.fes.map((f) => h('td', { class: 'right nowrap' },
+            missing(r, f.id) > 0 ? h('span', { class: 'badge err', title: `${missing(r, f.id)} minder dan het meeste` }, `${r.q[f.id]} (−${missing(r, f.id)})`) : h('b', r.q[f.id]))))))))
+        : h('p', { class: 'muted' }, onlyDiff.checked ? 'Geen verschillen.' : 'Geen artikelen.'));
+  };
+  const load = async () => {
+    store.set('fecmp', [...chosen]); store.set('fediff', onlyDiff.checked);
+    data = chosen.size >= 1 ? await GET(`/force-elements/compare?ids=${[...chosen].join(',')}`) : null;
+    if (data) draw(); else put(out, h('p', { class: 'muted' }, 'Kies minstens één force element.'));
+  };
+  onlyDiff.addEventListener('change', () => { store.set('fediff', onlyDiff.checked); draw(); });
+  q.addEventListener('input', debounce(draw, 150));
+
+  put(main(),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Force elements'),
+      can('beheerder') ? h('button', { class: 'primary', onclick: () => editFe() }, '+ Nieuw force element') : null),
+    h('p', { class: 'muted small' }, 'Een force element is een set materiaal die bij elkaar hoort. Hetzelfde artikel kan in meerdere force elements liggen; de voorraad blijft per force element gescheiden.'),
+    fes.length ? h('div', { class: 'card tight list' }, fes.map((f) => h('div', { class: 'item' },
+      h('div', { class: 'main' }, h('div', { class: 't' }, f.name), h('div', { class: 's' }, `${f.articles} artikelen · ${f.units} stuks op voorraad${f.issued ? ` · ${f.issued} uitgegeven` : ''}`, f.notes ? ` · ${f.notes}` : '')),
+      h('button', { onclick: () => { store.set('artfe', String(f.id)); go('#/artikelen'); } }, 'Artikelen'),
+      h('button', { onclick: () => labelDialog('articles', { all: 1, fe: f.id }) }, '🏷️'),
+      can('beheerder') ? h('button', { class: 'link', title: 'Bewerken', onclick: () => editFe(f) }, '✏️') : null)),
+      none.units ? h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't muted' }, 'Zonder force element'), h('div', { class: 's' }, `${none.articles} artikelen · ${none.units} stuks`)),
+        h('button', { onclick: () => { store.set('artfe', '0'); go('#/artikelen'); } }, 'Artikelen')) : null)
+      : h('p', { class: 'muted' }, 'Nog geen force elements. Ze ontstaan vanzelf bij de Excel-import (kolom Force element), of maak ze hier aan.'),
+    fes.length > 1 ? [
+      h('h2', 'Vergelijken'),
+      h('div', { class: 'card stack' },
+        h('div', { class: 'row', style: 'gap:4px 14px' }, fes.map((f) => h('label', { class: 'cb' },
+          h('input', { type: 'checkbox', checked: chosen.has(f.id), onchange: (e) => { e.target.checked ? chosen.add(f.id) : chosen.delete(f.id); load(); } }), f.name))),
+        h('div', { class: 'row' }, h('div', { class: 'grow' }, q), h('label', { class: 'cb' }, onlyDiff, 'Alleen verschillen'))),
+      out] : null);
+  if (fes.length > 1) load();
+});
+
 // ================================================================ historie
 route(/^#\/historie$/, async () => {
   const type = h('select', h('option', { value: '' }, 'Alle soorten'), Object.entries(MOVE_LABEL).map(([k, v]) => h('option', { value: k }, v)));
+  const fes = await loadFes(true);
+  const feSel = h('select', h('option', { value: '' }, 'Alle force elements'), fes.map((f) => h('option', { value: f.id }, f.name)));
+  feSel.addEventListener('change', () => load(false));
   const list = h('div', { class: 'card tight list' });
   let offset = 0;
   const more = h('button', { onclick: () => load(true) }, 'Meer laden');
   const load = async (append) => {
     if (!append) { offset = 0; put(list, ); }
-    const rows = await GET(`/movements?limit=100&offset=${offset}&type=${type.value}`);
+    const rows = await GET(`/movements?limit=100&offset=${offset}&type=${type.value}&fe=${feSel.value}`);
     offset += rows.length;
     rows.forEach((m) => list.append(movementLine(m)));
     more.hidden = rows.length < 100;
     if (!offset) put(list, h('p', { class: 'center muted', style: 'padding:16px' }, 'Geen mutaties.'));
   };
   type.addEventListener('change', () => load(false));
-  put(main(), h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Historie'), h('div', { style: 'min-width:180px' }, type)), list, h('div', { class: 'pager' }, more));
+  put(main(), h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Historie'), h('div', { style: 'min-width:160px' }, type), fes.length ? h('div', { style: 'min-width:160px' }, feSel) : null), list, h('div', { class: 'pager' }, more));
   load(false);
 });
 
@@ -1102,7 +1276,9 @@ route(/^#\/import$/, async () => {
         h('tr', h('td', 'Stuks met serienummer'), h('td', { class: 'right' }, s.serialsCreated)),
         h('tr', h('td', 'Bulkaantal toegevoegd'), h('td', { class: 'right' }, s.quantityAdded)),
         h('tr', h('td', 'Nieuwe locaties'), h('td', { class: 'right' }, s.locationsCreated)),
+        h('tr', h('td', 'Nieuwe force elements'), h('td', { class: 'right' }, s.feCreated || 0)),
         h('tr', h('td', 'Rijen overgeslagen'), h('td', { class: 'right' }, s.skipped)))),
+      s.perFe?.length ? [h('h3', 'Per force element (stuks)'), h('div', { class: 'row', style: 'gap:4px' }, s.perFe.map((f) => feBadge(`${f.name}: ${f.units}`)))] : null,
       r.warnings.length ? [h('h3', `Meldingen (${r.warnings.length})`), h('div', { class: 'small', style: 'max-height:260px;overflow:auto' }, r.warnings.map((w) => h('div', { class: 'notice small' }, `Rij ${w.row}: ${w.message}`)))] : null,
       r.dryRun && can('beheerder') ? h('button', { class: 'primary big', style: 'width:100%;margin-top:12px', onclick: async (e) => {
         e.target.disabled = true;
@@ -1122,14 +1298,14 @@ route(/^#\/import$/, async () => {
     h('h1', 'Excel import / export'),
     h('div', { class: 'card' },
       h('h2', { style: 'margin-top:0' }, '⬇️ Exporteren'),
-      h('p', { class: 'small muted' }, 'Excel met tabbladen Artikelen, Voorraad per locatie, Serienummers, Locaties en Historie.'),
+      h('p', { class: 'small muted' }, 'Excel met tabbladen Artikelen, Voorraad per locatie, Per force element, Serienummers, Locaties en Historie.'),
       h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => openFile('/api/export', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Download voorraad (.xlsx)'),
         h('button', { onclick: () => openFile('/api/export?history=0', `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`) }, 'Zonder historie'),
         can('admin') && !DEMO ? h('a', { class: 'btn', href: '/api/backup' }, 'Database-back-up') : null)),
     can('beheerder') ? h('div', { class: 'card stack' },
       h('h2', { style: 'margin-top:0' }, '⬆️ Importeren'),
       h('p', { class: 'small' }, 'Kolommen die herkend worden: ', h('b', 'Artikelnummer'), ' (verplicht), Benaming, Force element, Serienummer, Aantal, Locatie, Minimum. ',
-        'Dubbele artikelnummers worden samengevoegd. Rijen met een serienummer worden per stuk gevolgd. Zonder kolom Aantal telt elke rij als 1. ',
+        'Dubbele artikelnummers worden één artikel; de voorraad blijft per force element en locatie gescheiden. Rijen met een serienummer worden per stuk gevolgd. Zonder kolom Aantal telt elke rij als 1. ',
         'Zonder locatie komt alles in "Nog in te delen"; daarna verplaats je het met scannen.'),
       h('p', h('button', { class: 'link', onclick: () => openFile('/api/import/template', 'import-voorbeeld.xlsx') }, 'Voorbeeldbestand downloaden')),
       file, h('p', { class: 'hint' }, 'Je krijgt eerst een voorbeeld te zien; pas na "Importeren" wordt er iets opgeslagen.'),
@@ -1138,8 +1314,10 @@ route(/^#\/import$/, async () => {
 
 // ================================================================ gebruikers
 route(/^#\/gebruikers$/, async () => {
-  const users = await GET('/users');
+  const [users, fes] = await Promise.all([GET('/users'), loadFes(true)]);
   const roleOpts = Object.entries(ROLE_LABEL).map(([value, label]) => ({ value, label }));
+  const feField = (u) => fes.length ? [{ name: 'feIds', label: 'Mag alleen bijwerken en tellen in (niets aangevinkt = alle force elements)', type: 'checks', value: u?.fes || [], options: fes.map((f) => ({ value: f.id, label: f.name })) }] : [];
+  const feText = (u) => u.role === 'admin' || !u.fes?.length ? '' : ` · alleen ${u.fes.map(feNameOf).join(', ')}`;
   put(main(), 
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Gebruikers'),
       h('button', { class: 'primary', onclick: () => formDialog('Nieuwe gebruiker', [
@@ -1147,14 +1325,16 @@ route(/^#\/gebruikers$/, async () => {
         { name: 'displayName', label: 'Naam (optioneel)' },
         { name: 'role', label: 'Rol', type: 'select', value: 'gebruiker', options: roleOpts },
         { name: 'password', label: 'Wachtwoord (minstens 8 tekens)', type: 'password', autocomplete: 'new-password' },
+        ...feField(null),
       ], async (v) => { await POST('/users', v); toast('Gebruiker aangemaakt', 'ok'); render(); }) }, '+ Gebruiker')),
     h('div', { class: 'card tight list' }, users.map((u) => h('div', { class: 'item' },
-      h('div', { class: 'main' }, h('div', { class: 't' }, u.display_name || u.username, u.active ? '' : ' (uitgeschakeld)'), h('div', { class: 's' }, `${u.username} · ${ROLE_LABEL[u.role]}`)),
+      h('div', { class: 'main' }, h('div', { class: 't' }, u.display_name || u.username, u.active ? '' : ' (uitgeschakeld)'), h('div', { class: 's' }, `${u.username} · ${ROLE_LABEL[u.role]}${feText(u)}`)),
       h('button', { onclick: () => formDialog(`Gebruiker ${u.username}`, [
         { name: 'displayName', label: 'Naam', value: u.display_name },
         { name: 'role', label: 'Rol', type: 'select', value: u.role, options: roleOpts },
         { name: 'active', label: 'Actief (mag inloggen)', type: 'checkbox', value: u.active },
         { name: 'password', label: 'Nieuw wachtwoord (leeg = niet wijzigen)', type: 'password', autocomplete: 'new-password' },
+        ...feField(u),
       ], async (v) => { await PUT(`/users/${u.id}`, v); toast('Opgeslagen', 'ok'); render(); }) }, 'Bewerken')))),
     h('div', { class: 'card small' }, h('b', 'Rollen'), h('ul', Object.values(ROLE_LABEL).map((r) => h('li', r)))));
 });

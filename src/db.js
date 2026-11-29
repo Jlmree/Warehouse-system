@@ -48,12 +48,28 @@ CREATE TABLE IF NOT EXISTS articles (
 );
 CREATE INDEX IF NOT EXISTS idx_articles_fe ON articles(force_element);
 
--- Bulkvoorraad: aantal per artikel per locatie
+-- Force elements: sets materiaal die bij elkaar horen. fe_id 0 = geen force element.
+CREATE TABLE IF NOT EXISTS force_elements (
+  id         INTEGER PRIMARY KEY,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  notes      TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Gebruikers die alleen in bepaalde force elements mogen werken (geen regels = alle)
+CREATE TABLE IF NOT EXISTS user_force_elements (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  fe_id   INTEGER NOT NULL REFERENCES force_elements(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, fe_id)
+);
+
+-- Bulkvoorraad: aantal per artikel per locatie per force element
 CREATE TABLE IF NOT EXISTS stock (
   article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
   location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE RESTRICT,
+  fe_id       INTEGER NOT NULL DEFAULT 0,
   quantity    INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (article_id, location_id)
+  PRIMARY KEY (article_id, location_id, fe_id)
 );
 CREATE INDEX IF NOT EXISTS idx_stock_location ON stock(location_id);
 
@@ -64,6 +80,7 @@ CREATE TABLE IF NOT EXISTS serial_items (
   article_id    INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
   serial_number TEXT NOT NULL,
   location_id   INTEGER REFERENCES locations(id) ON DELETE RESTRICT,
+  fe_id         INTEGER NOT NULL DEFAULT 0,
   status        TEXT NOT NULL DEFAULT 'op_voorraad' CHECK (status IN ('op_voorraad','uitgegeven','afgeschreven')),
   issued_to     TEXT NOT NULL DEFAULT '',
   notes         TEXT NOT NULL DEFAULT '',
@@ -84,6 +101,8 @@ CREATE TABLE IF NOT EXISTS movements (
   from_location_id INTEGER REFERENCES locations(id) ON DELETE SET NULL,
   to_location_id   INTEGER REFERENCES locations(id) ON DELETE SET NULL,
   quantity         INTEGER NOT NULL DEFAULT 0,
+  fe_id            INTEGER NOT NULL DEFAULT 0,
+  to_fe_id         INTEGER,
   note             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_movements_article ON movements(article_id);
@@ -92,11 +111,55 @@ CREATE INDEX IF NOT EXISTS idx_movements_created ON movements(created_at);
 
 const PREFIX = { articles: 'A', locations: 'L', serial_items: 'S' };
 
+const columns = (db, table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+
+/**
+ * Oudere databases: force element zat op het artikel. Zet het om naar voorraad en serienummers.
+ */
+function migrate(db) {
+  if (!columns(db, 'stock').includes('fe_id')) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`INSERT OR IGNORE INTO force_elements (name) SELECT DISTINCT force_element FROM articles WHERE force_element != ''`);
+      db.exec(`CREATE TABLE stock_new (
+        article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+        location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE RESTRICT,
+        fe_id       INTEGER NOT NULL DEFAULT 0,
+        quantity    INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (article_id, location_id, fe_id))`);
+      db.exec(`INSERT INTO stock_new (article_id, location_id, fe_id, quantity)
+        SELECT st.article_id, st.location_id, COALESCE(fe.id, 0), st.quantity
+        FROM stock st JOIN articles a ON a.id = st.article_id LEFT JOIN force_elements fe ON fe.name = a.force_element`);
+      db.exec('DROP TABLE stock');
+      db.exec('ALTER TABLE stock_new RENAME TO stock');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_stock_location ON stock(location_id)');
+      if (!columns(db, 'serial_items').includes('fe_id')) {
+        db.exec('ALTER TABLE serial_items ADD COLUMN fe_id INTEGER NOT NULL DEFAULT 0');
+        db.exec(`UPDATE serial_items SET fe_id = COALESCE((SELECT fe.id FROM articles a JOIN force_elements fe ON fe.name = a.force_element
+          WHERE a.id = serial_items.article_id), 0)`);
+      }
+      if (!columns(db, 'movements').includes('fe_id')) {
+        db.exec('ALTER TABLE movements ADD COLUMN fe_id INTEGER NOT NULL DEFAULT 0');
+        db.exec('ALTER TABLE movements ADD COLUMN to_fe_id INTEGER');
+        db.exec(`UPDATE movements SET fe_id = COALESCE((SELECT fe.id FROM articles a JOIN force_elements fe ON fe.name = a.force_element
+          WHERE a.id = movements.article_id), 0)`);
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_stock_fe ON stock(fe_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_serial_fe ON serial_items(fe_id)');
+}
+
 function open(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
+  migrate(db);
 
   /** Voer fn uit binnen een transactie. */
   db.tx = (fn) => {
