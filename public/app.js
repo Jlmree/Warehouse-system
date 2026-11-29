@@ -268,10 +268,12 @@ const scanner = {
     this.qr = new Html5Qrcode(elId, { verbose: false });
     await this.qr.start({ facingMode: 'environment' }, { fps: 10, qrbox: (w, hgt) => { const s = Math.floor(Math.min(w, hgt) * 0.7); return { width: s, height: s }; } },
       (text) => {
+        // Zelfde code die in beeld blijft telt één keer. Haal hem even weg (1 s) om hem opnieuw te scannen,
+        // bijvoorbeeld bij een telling waar je hetzelfde artikel vaker scant.
         const now = Date.now();
-        if (text === this.last && now - this.lastAt < 2500) return;
+        const same = text === this.last && now - this.lastAt < 1000;
         this.last = text; this.lastAt = now;
-        this.onCode?.(text);
+        if (!same) this.onCode?.(text);
       }, () => {});
     this.running = true;
   },
@@ -373,7 +375,7 @@ async function render() {
 
 async function renderOnce() {
   const hash = curHash();
-  if (!hash.startsWith('#/scan') && !hash.startsWith('#/telling/')) scanner.stop();
+  await scanner.stop(); // elke pagina maakt zijn eigen camerabeeld; zet hem daar weer aan als hij aan stond
   countPage.onScan = null;
   closeDialog();
   if (!state.user && hash !== '#/login') {
@@ -711,8 +713,8 @@ route(/^#\/scan$/, async () => {
         h('button', { class: 'big', onclick: () => startAction('uitgifte') }, '⬆️ Uitgeven'),
         !a.serial_tracked && a.outstanding?.length ? h('button', { class: 'big', onclick: () => startAction('retour') }, '↩️ Retour') : null,
         a.serial_tracked || !canDirectCount() ? null : h('button', { class: 'big', onclick: () => startAction('telling') }, '🔢 Tellen')),
-      !a.serial_tracked && !canDirectCount() ? h('p', { class: 'hint center small' }, 'Tellen doe je via ', h('a', { href: '#/tellingen' }, 'Tellingen'), '; de beheerder verwerkt de verschillen.') : null,
-      a.serial_tracked && a.serials.some((x) => x.status === 'uitgegeven') ? h('p', { class: 'hint center small' }, 'Komt een uitgegeven stuk terug? Kies Ontvangen en scan het serienummer: dan komt het retour.') : null,
+      !a.serial_tracked && !canDirectCount() ? h('p', { class: 'hint center small' }, 'Tellen doe je via ', h('a', { href: '#/tellingen' }, 'Tellingen'), '; de beheerder verwerkt de verschillen.') : '',
+      a.serial_tracked && a.serials.some((x) => x.status === 'uitgegeven') ? h('p', { class: 'hint center small' }, 'Komt een uitgegeven stuk terug? Kies Ontvangen en scan het serienummer: dan komt het retour.') : '',
       h('p', { class: 'hint center' }, 'Of scan een ander artikel.'),
       h('div', { class: 'center' }, h('button', { class: 'link', onclick: () => reset() }, 'Opnieuw beginnen')));
       return;
@@ -1615,7 +1617,7 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
   const photoInput = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
   const photoBtn = h('button', { type: 'button', onclick: () => photoInput.click() }, '🖼️ Foto');
   const secure = window.isSecureContext && !DEMO;
-  const head = h('div'); const scanCard = h('div'); const here = h('div'); const report = h('div');
+  const head = h('div'); const scanCard = h('div'); const here = h('div'); const stats = h('div'); const report = h('div');
   const isOpen = () => rep.stocktake.status === 'open';
   const mayCount = () => isOpen() && can('gebruiker');
 
@@ -1670,7 +1672,9 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
     if (e.key === 'Enter') { e.preventDefault(); const v = codeInput.value.trim(); codeInput.value = ''; if (v) countPage.onScan(v); }
   });
   const setCam = async (on) => {
-    try { if (on) await scanner.start('reader', (c) => countPage.onScan?.(c)); else await scanner.stop(); } catch (e) { toast('Camera kon niet starten: ' + (e?.message || e), 'err'); }
+    try {
+      if (on) { await scanner.start('reader', (c) => countPage.onScan?.(c)); store.set('cam', true); } else { await scanner.stop(); store.set('cam', false); }
+    } catch (e) { toast('Camera kon niet starten: ' + (e?.message || e), 'err'); store.set('cam', false); }
     camBtn.textContent = scanner.running ? '⏹ Camera uit' : '📷 Camera';
   };
   camBtn.addEventListener('click', () => setCam(!scanner.running));
@@ -1687,7 +1691,9 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
     put(head,
       h('p', h('a', { href: '#/tellingen' }, '← Tellingen')),
       h('div', { class: 'row' }, h('h1', { class: 'grow', style: 'margin:0' }, t.name), h('span', { class: `badge ${COUNT_STATUS[t.status][1]}` }, COUNT_STATUS[t.status][0])),
-      h('p', { class: 'small muted' }, `${t.scope} · gestart door ${t.created_by_name || '?'} op ${fmtDate(t.created_at)}`),
+      h('p', { class: 'small muted' }, `${t.scope} · gestart door ${t.created_by_name || '?'} op ${fmtDate(t.created_at)}`));
+    // Cijfers en knoppen onder het scannen, zodat de camera op de telefoon bovenaan staat
+    put(stats, h('h2', 'Stand van de telling'),
       h('div', { class: 'grid' },
         h('div', { class: 'tile' }, h('div', { class: 'n' }, `${s.visited}/${s.locations}`), h('div', { class: 'l' }, 'plekken klaar', s.busy ? ` (${s.busy} bezig)` : '')),
         h('div', { class: 'tile' }, h('div', { class: 'n' }, s.ok), h('div', { class: 'l' }, 'regels kloppen')),
@@ -1709,20 +1715,28 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
         }, 'danger') : null));
   }
 
+  // Het scan-deel (met de camera) wordt één keer gemaakt; alleen het plek-deel wordt opnieuw getekend,
+  // zodat de camera blijft lopen tijdens het tellen.
+  const reader = h('div', { id: 'reader' });
+  const locBox = h('div', { style: 'margin-top:10px' });
+  const scanStatic = h('div', { class: 'card' },
+    h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) countPage.onScan(v); } }, 'Zoek')),
+    h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
+    reader,
+    !secure && !DEMO ? h('div', { class: 'notice small', style: 'margin-top:8px' }, 'De live camera werkt alleen via https://. Gebruik "Foto", een losse scanner, of open de app via het https-adres.') : null,
+    DEMO ? h('div', { class: 'notice small', style: 'margin-top:8px' }, 'In de demo werkt de live camera niet. Typ een code, bijvoorbeeld L00002 (plek), A00001 (artikel) of een serienummer, of gebruik Foto.') : null,
+    secure ? h('p', { class: 'hint small', style: 'margin:6px 0 0' }, 'Camera: houd elk label even in beeld tot je de piep hoort. Hetzelfde label nog eens tellen? Haal de camera even weg en richt opnieuw.') : null,
+    locBox);
   function drawScan() {
     if (!mayCount()) { put(scanCard); return; }
-    const pick = locationSelect((l) => setLoc(l), { only: scope });
-    put(scanCard, h('div', { class: 'card' },
-      h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) countPage.onScan(v); } }, 'Zoek')),
-      h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
-      h('div', { id: 'reader' }),
-      DEMO ? h('div', { class: 'notice small', style: 'margin-top:8px' }, 'In de demo werkt de live camera niet. Typ een code, bijvoorbeeld L00002 (plek), A00001 (artikel) of een serienummer, of gebruik Foto.') : null,
-      h('div', { style: 'margin-top:10px' }, cur ? [h('div', { class: 'row' }, h('b', { class: 'grow' }, `📍 ${cur.path}`),
-          rep.locations.find((l) => l.id === cur.id)?.done ? h('span', { class: 'badge ok' }, 'klaar') : null),
-        h('div', { class: 'row', style: 'margin-top:8px' },
-          h('button', { class: 'primary', onclick: () => placeDone() }, '✓ Plek klaar'),
-          h('button', { onclick: () => { cur = null; drawAll(); } }, 'Andere plek'))]
-        : [h('p', { class: 'hint', style: 'margin:0 0 6px' }, 'Stap 1: scan de plek die je gaat tellen, of kies hem hier. Stap 2: scan elk product; elke scan telt 1 op. Stap 3: tik op "Plek klaar". Pas dan telt wat je niet gescand hebt als 0.'), pick])));
+    if (!scanCard.contains(scanStatic)) put(scanCard, scanStatic);
+    put(locBox, cur ? [h('div', { class: 'row' }, h('b', { class: 'grow' }, `📍 ${cur.path}`),
+        rep.locations.find((l) => l.id === cur.id)?.done ? h('span', { class: 'badge ok' }, 'klaar') : null),
+      h('div', { class: 'row', style: 'margin-top:8px' },
+        h('button', { class: 'primary', onclick: () => placeDone() }, '✓ Plek klaar'),
+        h('button', { onclick: () => { cur = null; drawAll(); } }, 'Andere plek'))]
+      : [h('p', { class: 'hint', style: 'margin:0 0 6px' }, 'Stap 1: scan de plek die je gaat tellen, of kies hem hier. Stap 2: scan elk product; elke scan telt 1 op. Stap 3: tik op "Plek klaar". Pas dan telt wat je niet gescand hebt als 0.'),
+        locationSelect((l) => setLoc(l), { only: scope })]);
   }
 
   async function placeDone() {
@@ -1788,9 +1802,10 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
   }
 
   function drawAll() { drawHead(); drawScan(); drawHere(); drawReport(); }
-  put(main(), head, scanCard, here, report);
+  put(main(), head, scanCard, here, stats, report);
   drawAll();
   if (mayCount() && !('ontouchstart' in window)) codeInput.focus();
+  if (mayCount() && secure && store.get('cam', false) && 'ontouchstart' in window) setCam(true);
 });
 
 route(/^#\/historie$/, async () => {
