@@ -302,7 +302,8 @@ const scanner = {
 })();
 
 function handleGlobalScan(code) {
-  if (curHash().startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
+  if (curHash().startsWith('#/telling/') && countPage.onScan) countPage.onScan(code);
+  else if (curHash().startsWith('#/scan') && scanPage.onScan) scanPage.onScan(code);
   else { scanPage.pending = code; go('#/scan'); }
 }
 
@@ -334,6 +335,7 @@ const NAV = [
   { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
   { href: '#/fe', label: 'Force elements', ic: '◫', desktop: true },
   { href: '#/ontvangers', label: 'Ontvangers', ic: '👥', desktop: true },
+  { href: '#/tellingen', label: 'Tellingen', ic: '📋', desktop: true },
   { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
   { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
   { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
@@ -366,7 +368,8 @@ async function render() {
 
 async function renderOnce() {
   const hash = curHash();
-  if (!hash.startsWith('#/scan')) scanner.stop();
+  if (!hash.startsWith('#/scan') && !hash.startsWith('#/telling/')) scanner.stop();
+  countPage.onScan = null;
   closeDialog();
   if (!state.user && hash !== '#/login') {
     try { state.user = await api('GET', '/me', undefined, { allow401: true }); } catch { state.user = null; }
@@ -521,6 +524,7 @@ route(/^#\/meer$/, async () => {
     h('a', { href: '#/fe' }, h('div', { class: 'main t' }, '◫ Force elements vergelijken')),
     h('a', { href: '#/ontvangers' }, h('div', { class: 'main t' }, '🙋 Ontvangers (aan wie je uitgeeft)')),
     h('a', { href: '#/qr' }, h('div', { class: 'main t' }, '▦ QR-codes bekijken en printen')),
+    h('a', { href: '#/tellingen' }, h('div', { class: 'main t' }, '📋 Tellingen (telronde met scannen en Excel)')),
     h('a', { href: '#/historie' }, h('div', { class: 'main t' }, '🕘 Historie')),
     h('a', { href: '#/import' }, h('div', { class: 'main t' }, '⇅ Excel import / export')),
     can('admin') ? h('a', { href: '#/gebruikers' }, h('div', { class: 'main t' }, '👥 Gebruikers')) : null,
@@ -550,11 +554,11 @@ async function loadLocations(force) {
 }
 
 /** Keuzelijst met alle locaties, gegroepeerd per stelling/kast, plus zoeken op naam. */
-function locationSelect(onPick, { exclude } = {}) {
+function locationSelect(onPick, { exclude, only } = {}) {
   const sel = h('select', { 'aria-label': 'Kies een locatie' });
   const input = h('input', { type: 'search', placeholder: 'Zoek op naam, bijv. "B plank 2"…' });
   const draw = async () => {
-    const locs = (await loadLocations()).filter((l) => l.id !== exclude);
+    const locs = (await loadLocations()).filter((l) => l.id !== exclude && (!only || only.has(l.id)));
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = locs.filter((l) => words.every((w) => l.path.toLowerCase().includes(w) || l.code.toLowerCase() === w));
     const groups = new Map();
@@ -574,6 +578,7 @@ function locationSelect(onPick, { exclude } = {}) {
 }
 
 const scanPage = { onScan: null, pending: null, pendingAction: null };
+const countPage = { onScan: null };
 
 route(/^#\/scan$/, async () => {
   await Promise.all([loadLocations(true), loadFes(true), loadRecipients(true)]);
@@ -1478,6 +1483,200 @@ route(/^#\/ontvanger\/(\d+)$/, async (id) => {
     recipientCard(r, { header: false }),
     h('h2', 'Historie'),
     h('div', { class: 'card tight list' }, moves.length ? moves.map((m) => movementLine(m)) : h('p', { class: 'center muted', style: 'padding:16px' }, 'Nog geen uitgiftes.')));
+});
+
+// ================================================================ tellingen (telronde)
+const COUNT_STATUS = { open: ['open', 'ok'], afgesloten: ['afgesloten', 'warn'], verwerkt: ['verwerkt', ''] };
+const ROW_BADGE = { klopt: 'ok', meer: 'warn', minder: 'err', 'niet geteld': '', gevonden: 'ok', 'niet gevonden': 'err', 'op andere plek': 'warn', 'extra gevonden': 'warn' };
+
+route(/^#\/tellingen$/, async () => {
+  const [{ rows }] = await Promise.all([GET('/stocktakes'), loadFes(true), loadLocations(true)]);
+  const start = () => {
+    const locs = allLocations.filter((l) => l.path !== ONDERWEG && !l.path.startsWith(ONDERWEG + ' ›'));
+    formDialog('Nieuwe telling', [
+      { name: 'name', label: 'Naam', value: `Telling ${new Date().toLocaleDateString('nl-NL')}`, required: true },
+      { name: 'locationId', label: 'Wat tel je?', type: 'select', value: '', options: [{ value: '', label: 'Hele magazijn' }, ...locs.map((l) => ({ value: l.id, label: `${l.path} (met alles eronder)` }))] },
+      { name: 'feId', label: 'Force element', type: 'select', value: '', options: [{ value: '', label: 'Alle force elements' }, ...(FES || []).filter((f) => canFe(f.id)).map((f) => ({ value: f.id, label: f.name }))] },
+    ], async (v) => { const r = await POST('/stocktakes', v); go(`#/telling/${r.id}`); }, 'Starten');
+  };
+  put(main(),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Tellingen'), can('gebruiker') ? h('button', { class: 'primary', onclick: start }, '+ Nieuwe telling') : null),
+    h('p', { class: 'small muted' }, 'Bij een telling scan je per plek wat er ligt. Je ziet meteen wat klopt en wat afwijkt, en je downloadt de lijst als Excel. De voorraad verandert pas als de magazijnbeheerder de telling verwerkt.'),
+    rows.length ? h('div', { class: 'card tight list' }, rows.map((t) => h('a', { href: `#/telling/${t.id}` },
+      h('div', { class: 'main' }, h('div', { class: 't' }, t.name), h('div', { class: 's' }, `${t.scope} · ${t.created_by_name || '?'} · ${fmtDate(t.created_at)}`)),
+      h('div', { class: 'q' }, h('span', { class: `badge ${COUNT_STATUS[t.status][1]}` }, COUNT_STATUS[t.status][0]))))) : h('p', { class: 'muted' }, 'Nog geen tellingen.'));
+});
+
+route(/^#\/telling\/(\d+)$/, async (id) => {
+  await Promise.all([loadLocations(true), loadFes(true)]);
+  let rep = await GET(`/stocktakes/${id}`);
+  const scope = new Set(rep.locations.map((l) => l.id));
+  let cur = null; // plek die nu geteld wordt
+  let view = 'diff';
+  const codeInput = h('input', { placeholder: 'Scan plek, artikel of serienummer…', autocomplete: 'off', autocapitalize: 'characters', enterkeyhint: 'go' });
+  const camBtn = h('button', { type: 'button' }, '📷 Camera');
+  const photoInput = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
+  const photoBtn = h('button', { type: 'button', onclick: () => photoInput.click() }, '🖼️ Foto');
+  const secure = window.isSecureContext && !DEMO;
+  const head = h('div'); const scanCard = h('div'); const here = h('div'); const report = h('div');
+  const isOpen = () => rep.stocktake.status === 'open';
+  const mayCount = () => isOpen() && can('gebruiker');
+
+  const reload = async () => { rep = await GET(`/stocktakes/${id}`); drawAll(); };
+  const send = async (body) => POST(`/stocktakes/${id}/count`, { locationId: cur?.id, ...body });
+
+  const setLoc = async (l) => {
+    if (!scope.has(l.id)) { feedback(false); toast(`${l.path} hoort niet bij deze telling`, 'err'); return; }
+    cur = l;
+    try { await send({}); feedback(true); } catch (e) { feedback(false); toast(e.message, 'err'); }
+    await reload();
+  };
+  const countArticle = async (a, feId) => {
+    if (!cur) { feedback(false); toast('Scan eerst de plek die je telt', 'err'); return; }
+    if (a.serial_tracked) { feedback(false); toast(`${a.name} heeft serienummers: scan het serienummer-label`, 'err'); return; }
+    try {
+      const r = await send({ articleId: a.id, feId });
+      if (r.needFe) {
+        dialog(`${a.name}: welk force element?`, h('div', { class: 'stack' },
+          h('p', { class: 'small muted', style: 'margin:0' }, 'Dit artikel ligt hier in meer dan één force element.'),
+          r.needFe.map((f) => h('button', { onclick: () => { closeDialog(); countArticle(a, f.id); } }, f.name))),
+        [h('button', { onclick: closeDialog }, 'Annuleren')]);
+        return;
+      }
+      feedback(true); toast(`${a.name}${r.feName ? ` (${r.feName})` : ''}: ${r.quantity}`, 'ok');
+    } catch (e) { feedback(false); toast(e.message, 'err'); }
+    await reload();
+  };
+  const countSerial = async (serialId) => {
+    if (!cur) { feedback(false); toast('Scan eerst de plek die je telt', 'err'); return; }
+    try {
+      const r = await send({ serialItemId: serialId });
+      feedback(true); toast(r.already ? `SN ${r.serial} was al geteld` : `SN ${r.serial} gevonden${r.expectedHere ? '' : ' (hoort elders)'}`, r.already || !r.expectedHere ? 'warn' : 'ok');
+    } catch (e) { feedback(false); toast(e.message, 'err'); }
+    await reload();
+  };
+  countPage.onScan = async (code) => {
+    if (!mayCount()) { toast('Deze telling is niet open', 'err'); return; }
+    let r;
+    try { r = await GET(`/scan/${encodeURIComponent(code)}`); } catch (e) { feedback(false); toast(e.message, 'err'); return; }
+    if (r.type === 'location') return setLoc(allLocations.find((l) => l.id === r.location.id) || { id: r.location.id, path: r.location.path });
+    if (r.type === 'article') return countArticle(r.article);
+    if (r.type === 'serial') return countSerial(r.serialId);
+    if (r.type === 'serial_multiple') {
+      dialog('Welk serienummer?', h('div', { class: 'stack' }, r.serials.map((x) => h('button', { onclick: () => { closeDialog(); countSerial(x.id); } }, `${x.article_number} ${x.name} · SN ${x.serial_number}`))),
+        [h('button', { onclick: closeDialog }, 'Annuleren')]);
+      return;
+    }
+    feedback(false); toast('Bij een telling scan je een plek, artikel of serienummer', 'err');
+  };
+  codeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); const v = codeInput.value.trim(); codeInput.value = ''; if (v) countPage.onScan(v); }
+  });
+  const setCam = async (on) => {
+    try { if (on) await scanner.start('reader', (c) => countPage.onScan?.(c)); else await scanner.stop(); } catch (e) { toast('Camera kon niet starten: ' + (e?.message || e), 'err'); }
+    camBtn.textContent = scanner.running ? '⏹ Camera uit' : '📷 Camera';
+  };
+  camBtn.addEventListener('click', () => setCam(!scanner.running));
+  photoInput.addEventListener('change', async () => {
+    const f = photoInput.files[0]; photoInput.value = '';
+    if (!f) return;
+    try { countPage.onScan(await scanner.scanFile(f)); } catch { feedback(false); toast('Geen QR-code gevonden op de foto', 'err'); }
+  });
+
+  const st = () => rep.stocktake;
+  const action = (label, fn, cls = '') => h('button', { class: cls, onclick: async () => { try { await fn(); } catch (e) { toast(e.message, 'err'); } } }, label);
+  function drawHead() {
+    const t = st(); const s = rep.summary;
+    put(head,
+      h('p', h('a', { href: '#/tellingen' }, '← Tellingen')),
+      h('div', { class: 'row' }, h('h1', { class: 'grow', style: 'margin:0' }, t.name), h('span', { class: `badge ${COUNT_STATUS[t.status][1]}` }, COUNT_STATUS[t.status][0])),
+      h('p', { class: 'small muted' }, `${t.scope} · gestart door ${t.created_by_name || '?'} op ${fmtDate(t.created_at)}`),
+      h('div', { class: 'grid' },
+        h('div', { class: 'tile' }, h('div', { class: 'n' }, `${s.visited}/${s.locations}`), h('div', { class: 'l' }, 'plekken geteld')),
+        h('div', { class: 'tile' }, h('div', { class: 'n' }, s.ok), h('div', { class: 'l' }, 'regels kloppen')),
+        h('div', { class: 'tile' }, h('div', { class: 'n', style: s.more + s.less ? 'color:var(--err)' : '' }, s.more + s.less), h('div', { class: 'l' }, `met verschil (${s.more} meer, ${s.less} minder)`)),
+        s.serialsFound + s.serialsMissing + s.serialsOther ? h('div', { class: 'tile' }, h('div', { class: 'n' }, s.serialsFound), h('div', { class: 'l' }, `serienummers gevonden${s.serialsMissing ? `, ${s.serialsMissing} niet` : ''}`)) : null),
+      h('div', { class: 'row', style: 'margin:12px 0' },
+        h('button', { class: 'primary', onclick: () => openFile(`/api/stocktakes/${id}/export`, `${t.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'telling'}.xlsx`) }, '⬇ Excel-lijst'),
+        t.status === 'open' && can('gebruiker') ? action('Afsluiten', async () => { await POST(`/stocktakes/${id}/close`); toast('Telling afgesloten', 'ok'); await reload(); }) : null,
+        t.status === 'afgesloten' && can('gebruiker') ? action('Weer openen', async () => { await POST(`/stocktakes/${id}/reopen`); await reload(); }) : null,
+        t.status !== 'verwerkt' && isBoss() ? action('Verschillen verwerken', async () => {
+          const n = s.more + s.less;
+          if (!(await confirmDialog('Verschillen verwerken', `${n} ${n === 1 ? 'regel wordt' : 'regels worden'} aangepast naar het getelde aantal. Serienummers die op een andere plek gevonden zijn, worden daarheen verplaatst. Plekken die niet geteld zijn, blijven zoals ze zijn. Niet gevonden serienummers blijven staan: die controleer je zelf.`, 'Verwerken'))) return;
+          const r = await POST(`/stocktakes/${id}/apply`);
+          toast(`Verwerkt: ${r.corrected} aantallen aangepast${r.moved ? `, ${r.moved} serienummers verplaatst` : ''}`, 'ok'); await reload();
+        }) : null,
+        t.status !== 'verwerkt' && (isBoss() || t.created_by === state.user.id) ? action('Verwijderen', async () => {
+          if (!(await confirmDialog('Telling verwijderen', `${t.name} met alle scans verwijderen?`, 'Verwijderen'))) return;
+          await DEL(`/stocktakes/${id}`); go('#/tellingen');
+        }, 'danger') : null));
+  }
+
+  function drawScan() {
+    if (!mayCount()) { put(scanCard); return; }
+    const pick = locationSelect((l) => setLoc(l), { only: scope });
+    put(scanCard, h('div', { class: 'card' },
+      h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) countPage.onScan(v); } }, 'Zoek')),
+      h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
+      h('div', { id: 'reader' }),
+      DEMO ? h('div', { class: 'notice small', style: 'margin-top:8px' }, 'In de demo werkt de live camera niet. Typ een code, bijvoorbeeld L00002 (plek), A00001 (artikel) of een serienummer, of gebruik Foto.') : null,
+      h('div', { style: 'margin-top:10px' }, cur ? h('div', { class: 'row' }, h('b', { class: 'grow' }, `📍 ${cur.path}`), h('button', { onclick: () => { cur = null; drawAll(); } }, 'Andere plek'))
+        : [h('p', { class: 'hint', style: 'margin:0 0 6px' }, 'Stap 1: scan de plek die je gaat tellen, of kies hem hier. Stap 2: scan elk product. Elke scan telt 1 op.'), pick])));
+  }
+
+  function qtyEditor(r) {
+    const inp = h('input', { type: 'number', min: 0, value: r.counted ?? 0, inputmode: 'numeric', style: 'width:72px' });
+    const save = async (v) => {
+      try { await send({ articleId: r.article_id, feId: r.fe_id, set: Math.max(0, v) }); await reload(); } catch (e) { toast(e.message, 'err'); }
+    };
+    inp.addEventListener('change', () => save(+inp.value || 0));
+    return h('div', { class: 'row', style: 'gap:4px;flex-wrap:nowrap' },
+      h('button', { onclick: () => save((r.counted || 0) - 1) }, '−'), inp, h('button', { onclick: () => save((r.counted || 0) + 1) }, '+'));
+  }
+
+  function drawHere() {
+    if (!cur || !mayCount()) { put(here); return; }
+    const rows = rep.rows.filter((r) => r.location_id === cur.id);
+    const sers = rep.serials.filter((x) => x.expected_location === cur.path || x.found_location === cur.path);
+    put(here, h('h2', `Op deze plek`),
+      rows.length || sers.length ? h('div', { class: 'card tight list' },
+        rows.map((r) => h('div', { class: 'item' },
+          h('div', { class: 'main' }, h('div', { class: 't' }, r.name), h('div', { class: 's' }, `${r.article_number} `, r.fe ? feBadge(r.fe) : null, ` · verwacht ${r.expected}`)),
+          h('span', { class: `badge ${ROW_BADGE[r.status]}` }, r.diff ? `${r.diff > 0 ? '+' : ''}${r.diff}` : '✓'), qtyEditor(r))),
+        sers.map((x) => h('div', { class: 'item' },
+          h('div', { class: 'main' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, `${x.article_number} · SN ${x.serial_number} `, x.fe ? feBadge(x.fe) : null)),
+          h('span', { class: `badge ${ROW_BADGE[x.status]}` }, x.status),
+          x.found_location === cur.path ? h('button', { title: 'Scan ongedaan maken', onclick: async () => { await send({ serialItemId: x.serial_item_id, remove: true }); await reload(); } }, '✕') : null)))
+        : h('p', { class: 'muted' }, 'Hier hoort niets te liggen. Scan wat je vindt, of ga door naar de volgende plek.'));
+  }
+
+  function drawReport() {
+    const tabs = [['diff', 'Verschillen'], ['all', 'Alle regels'], ['locs', 'Plekken']];
+    const tabBar = h('div', { class: 'row', style: 'gap:6px;margin:16px 0 8px' }, tabs.map(([k, l]) => h('button', { class: view === k ? 'primary' : '', onclick: () => { view = k; drawReport(); } }, l)));
+    const rowEl = (r) => h('div', { class: 'item' },
+      h('div', { class: 'main' }, h('div', { class: 't' }, `${r.name}`), h('div', { class: 's' }, `${r.article_number} · ${r.location} `, r.fe ? feBadge(r.fe) : null)),
+      h('div', { class: 'right small' }, r.counted == null ? h('span', { class: 'badge' }, 'niet geteld') : [h('div', `${r.counted} / ${r.expected}`), h('span', { class: `badge ${ROW_BADGE[r.status]}` }, r.diff ? `${r.diff > 0 ? '+' : ''}${r.diff}` : 'klopt')]));
+    const serEl = (x) => h('div', { class: 'item' },
+      h('div', { class: 'main' }, h('div', { class: 't' }, `${x.name} · SN ${x.serial_number}`), h('div', { class: 's' }, x.status === 'op andere plek' || x.status === 'extra gevonden' ? `verwacht: ${x.expected_location} · gevonden: ${x.found_location}` : x.expected_location, ' ', x.fe ? feBadge(x.fe) : null)),
+      h('span', { class: `badge ${ROW_BADGE[x.status]}` }, x.status));
+    let body;
+    if (view === 'locs') {
+      body = h('div', { class: 'card tight list' }, rep.locations.map((l) => h('div', { class: 'item', role: mayCount() ? 'button' : null, style: mayCount() ? 'cursor:pointer' : null, onclick: mayCount() ? () => setLoc(allLocations.find((x) => x.id === l.id) || l) : null },
+        h('div', { class: 'main' }, h('div', { class: 't' }, l.path), h('div', { class: 's' }, l.visited ? `${l.by || '?'} · ${fmtDate(l.at)}` : 'nog niet geteld')),
+        h('span', { class: `badge ${l.visited ? 'ok' : ''}` }, l.visited ? '✓' : '—'))));
+    } else {
+      const rows = view === 'diff' ? rep.rows.filter((r) => r.status === 'meer' || r.status === 'minder') : rep.rows;
+      const sers = view === 'diff' ? rep.serials.filter((x) => x.status !== 'gevonden' && x.status !== 'niet geteld') : rep.serials;
+      body = rows.length || sers.length ? h('div', { class: 'card tight list' }, rows.map(rowEl), sers.map(serEl))
+        : h('p', { class: 'muted' }, view === 'diff' ? (rep.summary.visited ? 'Geen verschillen op de getelde plekken.' : 'Nog niets geteld.') : 'Geen regels.');
+    }
+    put(report, tabBar, body);
+  }
+
+  function drawAll() { drawHead(); drawScan(); drawHere(); drawReport(); }
+  put(main(), head, scanCard, here, report);
+  drawAll();
+  if (mayCount() && !('ontouchstart' in window)) codeInput.focus();
 });
 
 route(/^#\/historie$/, async () => {

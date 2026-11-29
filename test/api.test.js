@@ -494,3 +494,71 @@ test('beheerder van een force element: ontvangen en eigen plekken beheren', asyn
   const sr = (await call('GET', `/api/articles/${radio}`)).data.serials[0];
   assert.deepStrictEqual([sr.location_id, sr.fe_id], [kast1, a]);
 });
+
+test('telling: plekken en producten scannen, verschillen, Excel en verwerken', async (t) => {
+  const { server, call, setCookie } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const st = (await call('POST', '/api/locations', { name: 'Stelling A', type: 'stelling' })).data.id;
+  const [p1, p2] = (await call('POST', '/api/locations/bulk', { parent_id: st, prefix: 'Plank', from: 1, to: 2, type: 'plank' })).data.ids;
+  const kast = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp' })).data.id;
+  const helm = (await call('POST', '/api/articles', { article_number: '10000000002', name: 'Helm' })).data.id;
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: p1, feId: a, quantity: 3 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: p1, feId: b, quantity: 2 });
+  await call('POST', '/api/actions/receive', { articleId: helm, locationId: p2, feId: a, quantity: 5 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: a, quantity: 9 });
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: p1, feId: a, serials: ['R1', 'R2'] });
+  const sers = (await call('GET', `/api/articles/${radio}`)).data.serials;
+
+  const id = (await call('POST', '/api/stocktakes', { name: 'Stelling A november', locationId: st })).data.id;
+  const cnt = (body) => call('POST', `/api/stocktakes/${id}/count`, body);
+  // Plank 1: lamp ligt in twee FE's -> eerst kiezen
+  const amb = (await cnt({ locationId: p1, articleId: lamp })).data;
+  assert.deepStrictEqual(amb.needFe.map((f) => f.name).sort(), ['FE Alpha', 'FE Bravo']);
+  for (let i = 0; i < 3; i++) await cnt({ locationId: p1, articleId: lamp, feId: a });
+  assert.strictEqual((await cnt({ locationId: p1, articleId: lamp, feId: b, set: 1 })).data.quantity, 1);
+  assert.strictEqual((await cnt({ locationId: p1, articleId: radio })).status, 400, 'serie-artikel: serienummer scannen');
+  await cnt({ locationId: p1, serialItemId: sers[0].id });
+  assert.ok((await cnt({ locationId: p1, serialItemId: sers[0].id })).data.already);
+  assert.strictEqual((await cnt({ locationId: kast })).status, 400, 'kast hoort niet bij deze telling');
+
+  let rep = (await call('GET', `/api/stocktakes/${id}`)).data;
+  const line = (loc, art, fe) => rep.rows.find((r) => r.location_id === loc && r.article_id === art && r.fe_id === fe);
+  assert.strictEqual(line(p1, lamp, a).status, 'klopt');
+  assert.deepStrictEqual([line(p1, lamp, b).counted, line(p1, lamp, b).diff, line(p1, lamp, b).status], [1, -1, 'minder']);
+  assert.strictEqual(line(p2, helm, a).status, 'niet geteld');
+  assert.deepStrictEqual(rep.serials.map((s) => s.status).sort(), ['gevonden', 'niet gevonden']);
+  assert.ok(!rep.rows.some((r) => r.location_id === kast), 'kast valt buiten de telling');
+  assert.deepStrictEqual([rep.summary.visited, rep.summary.locations], [1, 3]);
+
+  // Plank 2: helm 6 (één meer)
+  await cnt({ locationId: p2, articleId: helm, add: 6 });
+  const x = await call('GET', `/api/stocktakes/${id}/export`, undefined, { raw: true });
+  assert.strictEqual(x.status, 200);
+  assert.match(x.headers.get('content-disposition'), /Stelling-A-november/);
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(Buffer.from(await x.arrayBuffer()));
+  const sheet = wb.getWorksheet('Telling');
+  const vals = []; sheet.eachRow((r, i) => { if (i > 1) vals.push(r.values.slice(1, 10)); });
+  assert.ok(vals.some((v) => v[2] === 'Helm' && v[4] === 5 && v[5] === 6 && v[6] === 1 && v[8] === 'meer'), JSON.stringify(vals));
+  assert.strictEqual(wb.getWorksheet('Serienummers').rowCount, 3);
+
+  // Gebruiker mag niet verwerken; beheerder wel
+  await call('POST', '/api/users', { username: 'kees', password: 'geheim123', role: 'gebruiker' });
+  setCookie(''); await call('POST', '/api/login', { username: 'kees', password: 'geheim123' });
+  assert.strictEqual((await call('POST', `/api/stocktakes/${id}/apply`)).status, 403);
+  setCookie(''); await call('POST', '/api/login', { username: 'jelmer', password: 'geheim123' });
+  await call('POST', `/api/stocktakes/${id}/close`);
+  assert.strictEqual((await cnt({ locationId: p2, articleId: helm })).status, 400, 'afgesloten');
+  const ap = (await call('POST', `/api/stocktakes/${id}/apply`)).data;
+  assert.deepStrictEqual(ap, { corrected: 2, moved: 0, missingSerials: 1 });
+  const stock = (await call('GET', `/api/articles/${lamp}`)).data.stock.map((s) => [s.location, s.fe, s.quantity]).sort();
+  assert.deepStrictEqual(stock, [['Kast 1', 'FE Alpha', 9], ['Stelling A › Plank 1', 'FE Alpha', 3], ['Stelling A › Plank 1', 'FE Bravo', 1]]);
+  assert.strictEqual((await call('GET', `/api/articles/${helm}`)).data.stock[0].quantity, 6);
+  assert.strictEqual((await call('GET', '/api/stocktakes')).data.rows[0].status, 'verwerkt');
+  assert.strictEqual((await call('DELETE', `/api/stocktakes/${id}`)).status, 400);
+});

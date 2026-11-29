@@ -97,6 +97,11 @@ async function seed(fetchFn) {
   }
   // Alpha stuurt 2 werklampen naar Bravo: die staan onderweg tot de beheerder van Bravo ze ontvangt
   await call('POST', '/actions/issue', { articleId: ids['10000400007'], fromLocationId: loc['Stelling A/Plank 3'], feId: fe['FE Alpha'], quantity: 2, toFeId: fe['FE Bravo'], note: 'Uitgeleend voor oefening' });
+
+  // Een telling die al begonnen is: Plank 1 van Stelling A is geteld (1 kabelhaspel minder dan verwacht)
+  const tel = (await call('POST', '/stocktakes', { name: 'Telling Stelling A', locationId: loc['Stelling A'] })).id;
+  await call('POST', `/stocktakes/${tel}/count`, { locationId: loc['Stelling A/Plank 1'], articleId: ids['10000400012'], set: 4 });
+  await call('POST', `/stocktakes/${tel}/count`, { locationId: loc['Stelling A/Plank 1'], articleId: ids['10000400031'], set: 1 });
 }
 
 module.exports = { seed };

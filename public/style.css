@@ -160,6 +160,7 @@ tr.click:hover td { background: rgba(127,127,127,.06); }
 }
 .toast.err { background: #b42318; }
 .toast.ok { background: #18794e; }
+.toast.warn { background: #b54708; }
 
 dialog {
   border: 0; border-radius: 12px; padding: 0; width: min(520px, 94vw); max-height: 90vh;

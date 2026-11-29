@@ -111,6 +111,40 @@ CREATE INDEX IF NOT EXISTS idx_movements_article ON movements(article_id);
 CREATE INDEX IF NOT EXISTS idx_movements_created ON movements(created_at);
 
 -- Ontvangers: personen, ploegen of eenheden waaraan wordt uitgegeven (QR-code P00001)
+-- Tellingen (telrondes): producten scannen per plek, verschillen zien en als Excel downloaden
+CREATE TABLE IF NOT EXISTS stocktakes (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT NOT NULL,
+  location_id INTEGER REFERENCES locations(id) ON DELETE SET NULL,
+  fe_id       INTEGER,
+  status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','afgesloten','verwerkt')),
+  created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  closed_at   TEXT,
+  note        TEXT NOT NULL DEFAULT ''
+);
+-- Plekken die in een telling bekeken zijn (ook als ze leeg bleken)
+CREATE TABLE IF NOT EXISTS stocktake_locations (
+  stocktake_id INTEGER NOT NULL REFERENCES stocktakes(id) ON DELETE CASCADE,
+  location_id  INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+  user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  at           TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (stocktake_id, location_id)
+);
+-- Getelde aantallen (bulk) en gevonden serienummers (quantity 1)
+CREATE TABLE IF NOT EXISTS stocktake_lines (
+  id             INTEGER PRIMARY KEY,
+  stocktake_id   INTEGER NOT NULL REFERENCES stocktakes(id) ON DELETE CASCADE,
+  location_id    INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+  article_id     INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+  fe_id          INTEGER NOT NULL DEFAULT 0,
+  serial_item_id INTEGER REFERENCES serial_items(id) ON DELETE CASCADE,
+  quantity       INTEGER NOT NULL DEFAULT 0,
+  user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_stl_take ON stocktake_lines(stocktake_id);
+
 CREATE TABLE IF NOT EXISTS recipients (
   id         INTEGER PRIMARY KEY,
   code       TEXT UNIQUE,
@@ -188,8 +222,11 @@ function open(file) {
   migrate(db);
 
   /** Voer fn uit binnen een transactie. */
+  let depth = 0; // geneste aanroepen lopen mee in de buitenste transactie
   db.tx = (fn) => {
+    if (depth > 0) { depth++; try { return fn(); } finally { depth--; } }
     db.exec('BEGIN IMMEDIATE');
+    depth = 1;
     try {
       const r = fn();
       db.exec('COMMIT');
@@ -197,6 +234,8 @@ function open(file) {
     } catch (e) {
       db.exec('ROLLBACK');
       throw e;
+    } finally {
+      depth = 0;
     }
   };
 

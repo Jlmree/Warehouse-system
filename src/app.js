@@ -5,6 +5,7 @@ const auth = require('./auth');
 const inv = require('./inventory');
 const excel = require('./excel');
 const labels = require('./labels');
+const stocktake = require('./stocktake');
 const QRCode = require('qrcode');
 
 const LOCATION_TYPES = ['ruimte', 'stelling', 'plank', 'palletbox', 'kast', 'vak', 'overig'];
@@ -721,6 +722,28 @@ function createApp(db) {
   r.get('/export', lezer, wrap(async (req, res) => {
     const buf = await excel.exportWorkbook(db, { includeHistory: req.query.history !== '0' });
     sendXlsx(res, buf, `voorraad-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }));
+
+  // ------------------------------------------------------------ tellingen (telrondes)
+  r.get('/stocktakes', lezer, (_req, res) => res.json({ rows: stocktake.list(db) }));
+  r.post('/stocktakes', gebruiker, (req, res) => res.json(stocktake.create(db, {
+    name: str(req.body.name, 100), locationId: idOrNull(req.body.locationId), feId: req.body.feId, userId: req.user.id, allowed: req.allowedFes })));
+  r.get('/stocktakes/:id', lezer, (req, res) => res.json(stocktake.report(db, req.params.id)));
+  r.post('/stocktakes/:id/count', gebruiker, (req, res) => res.json(stocktake.count(db, {
+    id: req.params.id, locationId: idOrNull(req.body.locationId), articleId: idOrNull(req.body.articleId), serialItemId: idOrNull(req.body.serialItemId),
+    feId: req.body.feId, add: req.body.add, set: req.body.set, remove: !!req.body.remove, userId: req.user.id, allowed: req.allowedFes })));
+  r.post('/stocktakes/:id/close', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'afgesloten')));
+  r.post('/stocktakes/:id/reopen', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'open')));
+  r.post('/stocktakes/:id/apply', beheerder, (req, res) => res.json(stocktake.apply(db, req.params.id, { userId: req.user.id })));
+  r.delete('/stocktakes/:id', gebruiker, (req, res) => {
+    const st = stocktake.get(db, req.params.id);
+    if (!isBoss(req) && st.created_by !== req.user.id) throw new inv.HttpError(403, 'Alleen wie de telling startte of de magazijnbeheerder mag hem verwijderen');
+    res.json(stocktake.remove(db, st.id));
+  });
+  r.get('/stocktakes/:id/export', lezer, wrap(async (req, res) => {
+    const st = stocktake.get(db, req.params.id);
+    const safe = st.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'telling';
+    sendXlsx(res, await stocktake.workbook(db, st.id), `${safe}-${new Date().toISOString().slice(0, 10)}.xlsx`);
   }));
 
   // Volledige back-up van de database downloaden (admin)
