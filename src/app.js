@@ -66,7 +66,7 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
-  r.get('/me', lezer, (req, res) => res.json(req.user));
+  r.get('/me', lezer, (req, res) => res.json({ ...req.user, articleNumber: { pattern: inv.ARTICLE_NUMBER_PATTERN, hint: inv.ARTICLE_NUMBER_HINT } }));
 
   r.post('/me/password', lezer, (req, res) => {
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);

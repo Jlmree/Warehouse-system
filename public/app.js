@@ -831,12 +831,20 @@ route(/^#\/artikelen$/, async () => {
   load(false);
 });
 
+/** Controle van het artikelnummerformaat dat de server opgeeft (leeg patroon = alles goed). */
+function articleNumberOk(nr) {
+  const p = state.user?.articleNumber?.pattern;
+  if (!p) return true;
+  try { return new RegExp(p).test(nr); } catch { return true; }
+}
+
 async function editArticle(a) {
   const fes = await GET('/force-elements');
   const dl = h('datalist', { id: 'fe-list' }, fes.map((f) => h('option', { value: f.name })));
+  let oddConfirmed = null;
   document.body.append(dl);
   formDialog(a ? 'Artikel bewerken' : 'Nieuw artikel', [
-    { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true },
+    { name: 'article_number', label: 'Artikelnummer', value: a?.article_number, required: true, inputmode: 'numeric', hint: state.user?.articleNumber?.hint || '' },
     { name: 'name', label: 'Benaming', value: a?.name, required: true },
     { name: 'force_element', label: 'Force element (groep)', value: a?.force_element },
     { name: 'unit', label: 'Eenheid', value: a?.unit || 'st' },
@@ -844,6 +852,12 @@ async function editArticle(a) {
     { name: 'serial_tracked', label: 'Volgen per serienummer', type: 'checkbox', value: a?.serial_tracked },
     { name: 'description', label: 'Omschrijving / opmerking', type: 'textarea', value: a?.description },
   ], async (v) => {
+    // Afwijkend nummer: eerst waarschuwen; nogmaals Opslaan met hetzelfde nummer slaat het toch op.
+    const nr = String(v.article_number || '').trim();
+    if (!articleNumberOk(nr) && nr !== a?.article_number && nr !== oddConfirmed) {
+      oddConfirmed = nr;
+      throw new Error(`${nr} heeft niet het gebruikelijke formaat (${state.user.articleNumber.hint || state.user.articleNumber.pattern}). Klopt het toch? Tik nogmaals op Opslaan.`);
+    }
     if (a) { await PUT(`/articles/${a.id}`, v); toast('Opgeslagen', 'ok'); render(); }
     else { const r = await POST('/articles', v); toast('Artikel aangemaakt', 'ok'); go(`#/artikel/${r.id}`); }
   });

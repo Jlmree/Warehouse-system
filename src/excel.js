@@ -115,11 +115,22 @@ function applyImport(db, rows, { dryRun = true, userId = null, defaultLocationId
   // Groepeer per artikelnummer om te bepalen of een artikel serienummers heeft.
   const groups = new Map();
   for (const r of rows) {
-    const nr = String(r.article_number || '').trim();
+    let nr = String(r.article_number || '').trim();
     if (!nr) { stats.skipped++; warn(r.row, 'Geen artikelnummer, rij overgeslagen'); continue; }
+    // Als tekst opgeslagen met scheidingstekens (10.000.123.456 of 10000 123 456): alleen de cijfers.
+    if (/^\d[\d .]*\d$/.test(nr) && /[ .]/.test(nr) && !inv.articleNumberOk(nr) && inv.articleNumberOk(nr.replace(/\D/g, ''))) nr = nr.replace(/\D/g, '');
     const key = nr.toLowerCase();
     if (!groups.has(key)) groups.set(key, { nr, rows: [] });
     groups.get(key).rows.push(r);
+  }
+
+  // Artikelnummers die niet het verwachte formaat hebben: één samenvattende waarschuwing.
+  const odd = [...groups.values()].filter((g) => !inv.articleNumberOk(g.nr));
+  stats.oddNumbers = odd.length;
+  if (odd.length) {
+    const list = odd.slice(0, 8).map((g) => `${g.nr} (rij ${g.rows[0].row})`).join(', ');
+    warn(odd[0].rows[0].row, `${odd.length} artikelnummer${odd.length === 1 ? ' heeft' : 's hebben'} niet het verwachte formaat`
+      + `${inv.ARTICLE_NUMBER_HINT ? ` (${inv.ARTICLE_NUMBER_HINT})` : ''}: ${list}${odd.length > 8 ? ', …' : ''}. Ze worden wel geïmporteerd; controleer op typefouten.`);
   }
 
   const existedBefore = new Set();
@@ -339,9 +350,9 @@ async function templateWorkbook() {
     { header: 'Locatie', width: 35 },
     { header: 'Minimum', width: 10 },
   ];
-  ws.addRow(['10001', 'Voorbeeld bulkartikel', 'Groep 1', '', 25, 'Stelling A / Plank 1', 5]);
-  ws.addRow(['10002', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0001', '', 'Kast 1 / Plank 2', '']);
-  ws.addRow(['10002', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0002', '', 'Kast 1 / Plank 2', '']);
+  ws.addRow(['10000123456', 'Voorbeeld bulkartikel', 'Groep 1', '', 25, 'Stelling A / Plank 1', 5]);
+  ws.addRow(['20000654321', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0001', '', 'Kast 1 / Plank 2', '']);
+  ws.addRow(['20000654321', 'Voorbeeld met serienummer', 'Groep 1', 'SN-0002', '', 'Kast 1 / Plank 2', '']);
   styleHeader(ws);
   const notes = wb.addWorksheet('Uitleg');
   [

@@ -45,8 +45,12 @@ function drawLabel(doc, item, x, y, w, h, { border = false } = {}) {
   const small = Math.max(4, big * 0.72);
   let cy = y + pad;
   doc.fillColor('black');
-  doc.font('Helvetica-Bold').fontSize(big);
-  doc.text(item.title || item.code, tx, cy, { width: tw, height: big * 1.25, ellipsis: true, lineBreak: false });
+  // Titel (vaak het artikelnummer) verkleinen tot hij op één regel past, zodat er geen cijfers wegvallen.
+  const title = String(item.title || item.code);
+  let tsize = big;
+  doc.font('Helvetica-Bold').fontSize(tsize);
+  while (tsize > 5 && doc.widthOfString(title) > tw) doc.fontSize(tsize -= 0.25);
+  doc.text(title, tx, cy, { width: tw, height: big * 1.25, ellipsis: true, lineBreak: false });
   cy += big * 1.2;
   const remaining = y + h - pad - cy - small * 1.15;
   if (item.subtitle && remaining > small) {

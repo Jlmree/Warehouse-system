@@ -167,3 +167,35 @@ test('volledige flow', async (t) => {
   assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: kabel.id, locationId: kast, quantity: 1 })).status, 403);
   assert.strictEqual((await call('GET', '/api/users')).status, 403);
 });
+
+test('artikelnummers van 11 cijfers', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const me = (await call('GET', '/api/me')).data;
+  assert.ok(me.articleNumber.pattern && me.articleNumber.hint, 'formaat wordt aan de app doorgegeven');
+
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Blad1');
+  ws.addRow(['Artikelnummer', 'Benaming']);
+  ws.addRow([10000123456, 'Als getal']);
+  ws.addRow(['20000123456', 'Als tekst']);
+  ws.addRow(['1000 012 3457', 'Met spaties']);
+  const f = ws.addRow([0, 'Formule']).getCell(1); f.value = { formula: '10000000000+5', result: 10000000005 };
+  ws.addRow(['1000012345', 'Tien cijfers']);
+  ws.addRow(['ABC-1', 'Ander formaat']);
+  const res = (await call('POST', '/api/import?commit=1', Buffer.from(await wb.xlsx.writeBuffer()))).data;
+  assert.strictEqual(res.stats.articlesCreated, 6);
+  assert.strictEqual(res.stats.oddNumbers, 2, 'alleen de twee afwijkende nummers');
+  const w = res.warnings.find((x) => x.message.includes('verwachte formaat'));
+  assert.ok(w && w.message.includes('1000012345') && w.message.includes('ABC-1'));
+  const nrs = (await call('GET', '/api/articles')).data.rows.map((a) => a.article_number).sort();
+  assert.deepStrictEqual(nrs, ['10000000005', '10000123456', '1000012345', '10000123457', '20000123456', 'ABC-1'].sort());
+
+  // Scannen of typen met spaties of punten vindt het artikel ook
+  assert.strictEqual((await call('GET', '/api/scan/10000123456')).data.type, 'article');
+  assert.strictEqual((await call('GET', '/api/scan/' + encodeURIComponent('10000 123 456'))).data.type, 'article');
+  assert.strictEqual((await call('GET', '/api/scan/10.000.123.456')).data.type, 'article');
+  // Zoeken op het laatste stuk van het nummer
+  assert.strictEqual((await call('GET', '/api/articles?q=123456')).data.total, 2);
+});
