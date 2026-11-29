@@ -415,7 +415,24 @@ function createApp(db) {
     const total = db.prepare(`SELECT COUNT(*) n FROM (${sql})`).get(...params).n;
     const limit = Math.min(500, Number(req.query.limit) || 100);
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    const rows = db.prepare(`SELECT * FROM (${sql}) ORDER BY article_number COLLATE NOCASE LIMIT ? OFFSET ?`).all(...params, limit, offset);
+    // Sorteren: nummer, naam, totaal, locaties of de voorraad van één force element (fe<id>)
+    const feQty = (id) => `((SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = x.id AND st.fe_id = ${id | 0})
+      + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = x.id AND s.fe_id = ${id | 0} AND s.status = 'op_voorraad'))`;
+    const sortKey = String(req.query.sort || 'number');
+    const sortCol = { number: 'x.article_number COLLATE NOCASE', name: 'x.name COLLATE NOCASE', total: 'x.total', locs: 'x.location_count' }[sortKey]
+      || (/^fe\d+$/.test(sortKey) ? feQty(Number(sortKey.slice(2))) : 'x.article_number COLLATE NOCASE');
+    const dir = req.query.dir === 'desc' ? 'DESC' : 'ASC';
+    const rows = db.prepare(`SELECT * FROM (${sql}) x ORDER BY ${sortCol} ${dir}, x.article_number COLLATE NOCASE LIMIT ? OFFSET ?`).all(...params, limit, offset);
+    // Voorraad en norm per force element, voor de kolommen in de tabel
+    if (rows.length) {
+      const ids = rows.map((a) => a.id).join(',');
+      const per = new Map(rows.map((a) => [a.id, {}]));
+      const add = (aid, fe, k, n) => { const o = per.get(aid); (o[fe] ||= { qty: 0, norm: 0 })[k] += n; };
+      for (const x of db.prepare(`SELECT article_id, fe_id, SUM(quantity) n FROM stock WHERE article_id IN (${ids}) GROUP BY article_id, fe_id`).all()) add(x.article_id, x.fe_id ?? 0, 'qty', x.n);
+      for (const x of db.prepare(`SELECT article_id, fe_id, COUNT(*) n FROM serial_items WHERE status = 'op_voorraad' AND article_id IN (${ids}) GROUP BY article_id, fe_id`).all()) add(x.article_id, x.fe_id ?? 0, 'qty', x.n);
+      for (const x of db.prepare(`SELECT article_id, fe_id, quantity n FROM fe_norms WHERE quantity > 0 AND article_id IN (${ids})`).all()) add(x.article_id, x.fe_id, 'norm', x.n);
+      for (const a of rows) a.perFe = per.get(a.id);
+    }
     res.json({ total, rows });
   });
 

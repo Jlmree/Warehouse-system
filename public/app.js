@@ -299,6 +299,13 @@ const scanner = {
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
     if ($('#dialog').open) return;
     const now = performance.now();
+    // Sneltoets: / springt naar het zoek- of scanveld van de pagina (of opent Scannen)
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && now - lastT > 80) {
+      e.preventDefault();
+      const f = $('main .scanbox input') || $('main input[type=search]');
+      if (f) { f.focus(); f.select?.(); } else go('#/scan');
+      return;
+    }
     if (now - lastT > 80) buf = '';
     lastT = now;
     if (e.key === 'Enter') {
@@ -335,26 +342,41 @@ if (DEMO) {
   });
 }
 
+// Breed scherm (zelfde grens als in style.css). Bij het wisselen tekenen we de pagina opnieuw.
+const wideMq = window.matchMedia('(min-width: 1100px)');
+const isWide = () => wideMq.matches;
+wideMq.addEventListener?.('change', () => { if (state.user && curHash().startsWith('#/locatie')) render(); });
+
 const NAV = [
-  { href: '#/', label: 'Overzicht', ic: '🏠' },
-  { href: '#/scan', label: 'Scannen', ic: '⌖', cls: 'scan' },
-  { href: '#/artikelen', label: 'Artikelen', ic: '🔎' },
-  { href: '#/locaties', label: 'Locaties', ic: '🗄️' },
-  { href: '#/fe', label: 'Force elements', ic: '◫', desktop: true },
-  { href: '#/ontvangers', label: 'Ontvangers', ic: '👥', desktop: true },
-  { href: '#/tellingen', label: 'Tellingen', ic: '📋', desktop: true },
-  { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true },
-  { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true },
-  { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer' },
-  { href: '#/gebruikers', label: 'Gebruikers', ic: '👥', desktop: true, role: 'admin' },
+  { href: '#/', label: 'Overzicht', ic: '🏠', group: 'Werk' },
+  { href: '#/scan', label: 'Scannen', ic: '⌖', cls: 'scan', group: 'Werk' },
+  { href: '#/tellingen', label: 'Tellingen', ic: '📋', desktop: true, group: 'Werk' },
+  { href: '#/artikelen', label: 'Artikelen', ic: '🔎', group: 'Voorraad' },
+  { href: '#/locaties', label: 'Locaties', ic: '🗄️', group: 'Voorraad' },
+  { href: '#/fe', label: 'Force elements', ic: '◫', desktop: true, group: 'Voorraad' },
+  { href: '#/ontvangers', label: 'Ontvangers', ic: '🙋', desktop: true, group: 'Voorraad' },
+  { href: '#/historie', label: 'Historie', ic: '🕘', desktop: true, group: 'Voorraad' },
+  { href: '#/qr', label: 'QR-codes', ic: '▦', desktop: true, group: 'Beheer' },
+  { href: '#/import', label: 'Import/export', ic: '⇅', desktop: true, role: 'lezer', group: 'Beheer' },
+  { href: '#/gebruikers', label: 'Gebruikers', ic: '👥', desktop: true, role: 'admin', group: 'Beheer' },
   { href: '#/meer', label: 'Meer', ic: '☰', mobile: true },
 ];
 
 function renderNav() {
   const cur = curHash();
-  const active = (href) => (href === '#/' ? cur === '#/' || cur === '' : cur.startsWith(href)) ? 'active' : '';
+  const prefix = { '#/artikelen': ['#/artikel/'], '#/locaties': ['#/locatie/'], '#/ontvangers': ['#/ontvanger/'], '#/tellingen': ['#/telling/'] };
+  const active = (href) => (href === '#/' ? cur === '#/' || cur === ''
+    : cur.startsWith(href) || (prefix[href] || []).some((p) => cur.startsWith(p))) ? 'active' : '';
   const items = NAV.filter((n) => !n.role || can(n.role));
-  put($('#mainnav'), ...items.filter((n) => !n.mobile).map((n) => h('a', { href: n.href, class: active(n.href) }, n.label)));
+  // Op een breed scherm staat het menu links, in groepen; daaronder bovenin op één of twee regels.
+  const side = [];
+  let group = null;
+  for (const n of items.filter((x) => !x.mobile)) {
+    if (n.group !== group) { group = n.group; side.push(h('div', { class: 'navgroup' }, group)); }
+    side.push(h('a', { href: n.href, class: active(n.href) }, h('span', { class: 'ic' }, n.ic), h('span', n.label)));
+  }
+  side.push(h('div', { class: 'navtip' }, h('kbd', '/'), ' zoeken of scannen'));
+  put($('#mainnav'), ...side);
   put($('#bottomnav'), ...items.filter((n) => !n.desktop).map((n) =>
     h('a', { href: n.href, class: `${n.cls || ''} ${active(n.href)}` }, h('span', { class: 'ic' }, n.ic), n.label)));
   $('#me').textContent = `👤 ${state.user.display_name || state.user.username}`;
@@ -384,6 +406,7 @@ async function renderOnce() {
   }
   const logged = !!state.user && hash !== '#/login';
   $('#topbar').hidden = !logged; $('#bottomnav').hidden = !logged;
+  document.body.classList.toggle('withnav', logged);
   if (logged) renderNav();
   for (const [re, fn] of routes) {
     const m = hash.match(re);
@@ -525,31 +548,35 @@ route(/^#\/?$/, async () => {
         h('div', { class: 'n' }, f.units), h('div', { class: 'l' }, `${f.name} · stuks`, under ? h('div', h('span', { class: 'badge err' }, `${under} onder norm`)) : null,
           f.incoming ? h('div', h('span', { class: 'badge warn' }, `${f.incoming} onderweg`)) : null));
     }))] : null;
-  put(main(), 
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overzicht'), h('a', { class: 'btn primary', href: '#/scan' }, '⌖ Scannen')),
-    myCard,
-    incoming,
-    rejectedCard,
+  const tiles = h('div', { class: 'grid' },
+    h('a', { class: 'tile', href: '#/artikelen', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.articles), h('div', { class: 'l' }, 'artikelen')),
+    h('div', { class: 'tile' }, h('div', { class: 'n' }, c.bulkUnits + c.serialsInStock), h('div', { class: 'l' }, 'stuks op voorraad', c.onderweg ? ` (waarvan ${c.onderweg} onderweg)` : '')),
+    h('div', { class: 'tile' }, h('div', { class: 'n' }, c.serialsIssued), h('div', { class: 'l' }, 'stuks met serienummer uitgegeven')),
+    h('a', { class: 'tile', href: '#/locaties', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.locations), h('div', { class: 'l' }, 'locaties')));
+  const todo = [incoming, rejectedCard,
     belowNorm.length ? [h('h2', `Onder de norm (${belowNorm.length})`),
       h('div', { class: 'card tight list' }, belowNorm.slice(0, 50).map((x) => h('a', { href: `#/artikel/${x.article_id}` },
         h('div', { class: 'main' }, h('div', { class: 't' }, `${x.article_number} · ${x.name}`), h('div', { class: 's' }, feBadge(x.fe, mine.includes(x.fe_id) ? 'err' : ''))),
         h('div', { class: 'q' }, h('span', { class: 'badge err' }, `${x.have} / ${x.norm}`)))))] : null,
-    h('div', { class: 'grid' },
-      h('a', { class: 'tile', href: '#/artikelen', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.articles), h('div', { class: 'l' }, 'artikelen')),
-      h('div', { class: 'tile' }, h('div', { class: 'n' }, c.bulkUnits + c.serialsInStock), h('div', { class: 'l' }, 'stuks op voorraad', c.onderweg ? ` (waarvan ${c.onderweg} onderweg)` : '')),
-      h('div', { class: 'tile' }, h('div', { class: 'n' }, c.serialsIssued), h('div', { class: 'l' }, 'stuks met serienummer uitgegeven')),
-      h('a', { class: 'tile', href: '#/locaties', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.locations), h('div', { class: 'l' }, 'locaties'))),
     h('h2', `Onder minimum totaal (${d.low.length})`),
     d.low.length ? h('div', { class: 'card tight list' }, d.low.map((a) => h('a', { href: `#/artikel/${a.id}` },
       h('div', { class: 'main' }, h('div', { class: 't' }, `${a.article_number} · ${a.name}`), h('div', { class: 's' }, a.unit || '')),
       h('div', { class: 'q' }, h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`)))))
-      : h('p', { class: 'muted' }, c.articles ? 'Alles is boven het minimum. Stel bij een artikel een minimum in om hier meldingen te krijgen.' : 'Nog geen artikelen. Begin met locaties aanmaken en daarna een Excel-import.'),
-    fes.length ? [h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Force elements'), h('a', { href: '#/fe', class: 'small' }, 'Vergelijken →')),
-      h('div', { class: 'grid' }, fes.slice().sort(ownFirst).map((f) => h('a', { class: 'tile', href: '#/fe', style: 'text-decoration:none;color:inherit' },
-        h('div', { class: 'n' }, f.units), h('div', { class: 'l' }, `${f.name} · ${f.articles} artikelen`))))] : null,
-    h('h2', 'Laatste mutaties'),
-    d.recent.length ? h('div', { class: 'card tight list' }, d.recent.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
-    h('p', h('a', { href: '#/historie' }, 'Alle historie →')),
+      : h('p', { class: 'muted' }, c.articles ? 'Alles is boven het minimum. Stel bij een artikel een minimum in om hier meldingen te krijgen.' : 'Nog geen artikelen. Begin met locaties aanmaken en daarna een Excel-import.')];
+  put(main(),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overzicht'), h('a', { class: 'btn primary', href: '#/scan' }, '⌖ Scannen')),
+    myCard,
+    h('div', { class: 'cols' },
+      // Links: wat je moet doen. Rechts: de stand en wat er gebeurd is.
+      h('div', todo),
+      h('div',
+        h('h2', 'Voorraad'), tiles,
+        fes.length ? [h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Force elements'), h('a', { href: '#/fe', class: 'small' }, 'Vergelijken →')),
+          h('div', { class: 'grid' }, fes.slice().sort(ownFirst).map((f) => h('a', { class: 'tile', href: '#/fe', style: 'text-decoration:none;color:inherit' },
+            h('div', { class: 'n' }, f.units), h('div', { class: 'l' }, `${f.name} · ${f.articles} artikelen`))))] : null,
+        h('h2', 'Laatste mutaties'),
+        d.recent.length ? h('div', { class: 'card tight list' }, d.recent.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
+        h('p', h('a', { href: '#/historie' }, 'Alle historie →')))),
   );
 });
 
@@ -1121,11 +1148,12 @@ route(/^#\/scan$/, async () => {
 
   put(main(), 
     h('h1', 'Scannen'),
-    h('div', { class: 'card' },
-      h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) scanPage.onScan(v); } }, 'Zoek')),
-      h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
-      reader),
-    panel);
+    h('div', { class: 'cols side' },
+      h('div', { class: 'card' },
+        h('div', { class: 'scanbox' }, codeInput, h('button', { class: 'primary', onclick: () => { const v = codeInput.value.trim(); codeInput.value = ''; if (v) scanPage.onScan(v); } }, 'Zoek')),
+        h('div', { class: 'row', style: 'margin-top:8px' }, secure ? camBtn : null, photoBtn, photoInput),
+        reader),
+      panel));
   draw();
   if (secure && store.get('cam', false) && 'ontouchstart' in window) setCam(true);
   focusInput();
@@ -1154,24 +1182,46 @@ route(/^#\/artikelen$/, async () => {
   let offset = 0;
   let rows = [];
   let total = 0;
+  let sort = store.get('artsort', { key: 'number', dir: 'asc' });
 
   const updateSel = () => { selInfo.textContent = selected.size ? `${selected.size} geselecteerd` : ''; };
   const load = async (more) => {
     store.set('artq', q.value); store.set('artfe', fe.value);
     if (!more) { offset = 0; rows = []; }
-    const p = new URLSearchParams({ q: q.value, fe: fe.value, low: low.checked ? '1' : '', limit: 100, offset });
+    const p = new URLSearchParams({ q: q.value, fe: fe.value, low: low.checked ? '1' : '', limit: 100, offset, sort: sort.key, dir: sort.dir });
     const r = await GET('/articles?' + p);
     total = r.total; rows = rows.concat(r.rows); offset = rows.length;
     info.textContent = `${total} artikel${total === 1 ? '' : 'en'}`;
-    const tbl = h('table', h('thead', h('tr',
+    // Kolom per force element (op een breed scherm): voorraad / norm, rood onder de norm
+    const feCols = isWide() && fe.value === '' ? fes.concat(none.articles ? [{ id: 0, name: 'Geen FE' }] : []) : [];
+    const sortTh = (key, label, cls = '') => h('th', { class: `sort ${cls} ${sort.key === key ? 'on' : ''}`, title: 'Sorteren',
+      onclick: () => { sort = { key, dir: sort.key === key && sort.dir === 'asc' ? 'desc' : 'asc' }; store.set('artsort', sort); load(false); } },
+      label, sort.key === key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+    const feCell = (a, f) => {
+      const x = a.perFe?.[f.id];
+      if (!x) return h('td', { class: 'right wide-only muted' }, '–');
+      const under = x.norm > 0 && x.qty < x.norm;
+      return h('td', { class: 'right nowrap wide-only' }, x.norm > 0
+        ? h('span', { class: `badge ${under ? 'err' : 'ok'}`, title: under ? `${x.norm - x.qty} onder de norm` : 'Op norm' }, `${x.qty} / ${x.norm}`)
+        : h('b', x.qty));
+    };
+    const tbl = h('table', { class: 'arttable' }, h('thead', h('tr',
       h('th', { style: 'width:34px' }, h('input', { type: 'checkbox', title: 'Alles selecteren', onchange: (e) => { rows.forEach((a) => e.target.checked ? selected.add(a.id) : selected.delete(a.id)); load(false); } })),
-      h('th', 'Artikel'), h('th', { class: 'hide-sm' }, 'Force elements'), h('th', { class: 'right' }, fe.value !== '' ? 'In FE / totaal' : 'Voorraad'))),
+      sortTh('name', 'Artikel'),
+      feCols.length ? null : h('th', { class: 'hide-sm' }, 'Force elements'),
+      feCols.length ? h('th', { class: 'hide-sm narrow-only' }, 'Force elements') : null,
+      feCols.map((f) => sortTh(`fe${f.id}`, f.name, 'right wide-only')),
+      sortTh('locs', 'Locaties', 'right wide-only'),
+      sortTh('total', fe.value !== '' ? 'In FE / totaal' : 'Totaal', 'right'))),
     h('tbody', rows.map((a) => h('tr', { class: 'click', onclick: (e) => { if (e.target.type !== 'checkbox') go(`#/artikel/${a.id}`); } },
       h('td', h('input', { type: 'checkbox', checked: selected.has(a.id), onchange: (e) => { e.target.checked ? selected.add(a.id) : selected.delete(a.id); updateSel(); } })),
-      h('td', h('div', { style: 'font-weight:600' }, a.name), h('div', { class: 'muted small' }, a.article_number, a.serial_tracked ? ' · SN' : '', a.location_count > 1 ? ` · ${a.location_count} locaties` : '')),
-      h('td', { class: 'small' }, a.fes || ''),
+      h('td', h('div', { style: 'font-weight:600' }, a.name), h('div', { class: 'muted small' }, a.article_number, a.unit && a.unit !== 'st' ? ` · ${a.unit}` : '', a.serial_tracked ? ' · SN' : '',
+        h('span', { class: 'narrow-only' }, a.location_count > 1 ? ` · ${a.location_count} locaties` : ''))),
+      h('td', { class: `small hide-sm ${feCols.length ? 'narrow-only' : ''}` }, a.fes || ''),
+      feCols.map((f) => feCell(a, f)),
+      h('td', { class: 'right wide-only' }, a.location_count || 0),
       h('td', { class: 'right nowrap' }, a.fe_total != null ? h('span', h('b', a.fe_total), h('span', { class: 'muted' }, ` / ${a.total}`))
-        : a.min_stock > 0 && a.total < a.min_stock ? h('span', { class: 'badge err' }, `${a.total} / ${a.min_stock}`) : h('b', a.total))))));
+        : a.min_stock > 0 && a.total < a.min_stock ? h('span', { class: 'badge err', title: `Minimum ${a.min_stock}` }, `${a.total} / ${a.min_stock}`) : h('b', a.total))))));
     put(listEl, h('div', { class: 'tablewrap' }, tbl),
       rows.length < total ? h('div', { class: 'pager' }, h('button', { onclick: () => load(true) }, `Meer laden (${total - rows.length})`)) : null,
       !rows.length ? h('p', { class: 'center muted', style: 'padding:16px' }, 'Geen artikelen gevonden.') : null);
@@ -1186,7 +1236,7 @@ route(/^#\/artikelen$/, async () => {
       can('beheerder') ? h('button', { class: 'primary', onclick: () => editArticle() }, '+ Nieuw artikel') : null),
     h('div', { class: 'card stack' },
       q,
-      h('div', { class: 'row' }, h('div', { class: 'grow' }, fe), h('label', { class: 'cb' }, low, 'Onder minimum'))),
+      h('div', { class: 'row' }, h('div', { class: 'grow' }, fe), h('label', { class: 'cb' }, low, 'Onder norm of minimum'))),
     h('div', { class: 'row', style: 'margin-bottom:8px' }, info, h('span', { class: 'spacer' }), selInfo,
       h('button', { onclick: () => {
         if (selected.size) labelDialog('articles', { ids: [...selected].join(',') }, selected.size);
@@ -1258,6 +1308,7 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
       !a.serial_tracked && a.outstanding?.length ? h('button', { onclick: () => gotoScan('retour') }, '↩️ Retour') : null,
       a.serial_tracked || !canDirectCount() ? null : h('button', { onclick: () => gotoScan('telling') }, '🔢 Tellen')) : null,
     a.outstanding?.length ? h('p', { class: 'small muted', style: 'margin-top:-4px' }, 'In bezit bij: ', a.outstanding.map((o) => `${o.name} (${o.quantity})`).join(', ')) : null,
+    h('div', { class: 'cols' }, h('div',
     h('h2', 'Locaties'),
     a.stock.length ? h('div', { class: 'card tight list' }, a.stock.map((s) => h('a', { href: `#/locatie/${s.location_id}` }, h('div', { class: 'main t' }, `📍 ${s.location} `, feBadge(s.fe)), h('div', { class: 'q' }, s.quantity))))
       : h('p', { class: 'muted' }, 'Niets op voorraad.'),
@@ -1271,12 +1322,13 @@ route(/^#\/artikel\/(\d+)$/, async (id) => {
         can('beheerder') ? h('button', { class: 'link', title: 'Bewerken', onclick: () => editSerial(s) }, '✏️') : null))),
       !a.serials.length ? h('p', { class: 'muted' }, 'Nog geen serienummers.') : null,
     ] : null,
-    h('h2', 'Historie'),
-    hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m, { showArticle: false }))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
     can('admin') ? h('p', { style: 'margin-top:24px' }, h('button', { class: 'danger', onclick: async () => {
       if (!(await confirmDialog('Artikel verwijderen', `${a.article_number} ${a.name} en de historie ervan verwijderen?`, 'Verwijderen'))) return;
       try { await DEL(`/articles/${a.id}`); toast('Verwijderd', 'ok'); go('#/artikelen'); } catch (e) { toast(e.message, 'err'); }
-    } }, 'Artikel verwijderen')) : null,
+    } }, 'Artikel verwijderen')) : null),
+    h('div',
+    h('h2', 'Historie'),
+    hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m, { showArticle: false }))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'))),
   );
 });
 
@@ -1328,9 +1380,11 @@ async function bulkLocations(parent) {
   }, 'Aanmaken');
 }
 
-route(/^#\/locaties$/, async () => {
+// De boom met locaties. Op een breed scherm staat hij links naast de gekozen locatie.
+let locTreeScroll = 0;
+async function locationTree(selId) {
   const { rows } = await GET('/locations');
-  const q = h('input', { type: 'search', placeholder: 'Zoek locatie…' });
+  const q = h('input', { type: 'search', placeholder: 'Zoek locatie…', value: store.get('locq', '') });
   const tree = h('div', { class: 'card tight tree' });
   const byParent = new Map();
   rows.forEach((r) => { const k = r.parent_id ?? 0; if (!byParent.has(k)) byParent.set(k, []); byParent.get(k).push(r); });
@@ -1338,11 +1392,12 @@ route(/^#\/locaties$/, async () => {
   const collapsed = new Set(store.get('collapsed', []));
   const draw = () => {
     const term = q.value.toLowerCase();
+    store.set('locq', q.value);
     const out = [];
     const line = (r, depth) => {
       const kids = byParent.get(r.id) || [];
       const items = r.bulk_units + r.serial_count;
-      out.push(h('a', { href: `#/locatie/${r.id}` },
+      out.push(h('a', { href: `#/locatie/${r.id}`, class: String(r.id) === String(selId) ? 'sel' : '' },
         h('span', { class: 'ind', style: `width:${depth * 18}px` }),
         kids.length && !term ? h('button', { class: 'link', onclick: (e) => { e.preventDefault(); collapsed.has(r.id) ? collapsed.delete(r.id) : collapsed.add(r.id); store.set('collapsed', [...collapsed]); draw(); } }, collapsed.has(r.id) ? '▸' : '▾') : h('span', { style: 'width:20px;display:inline-block' }),
         h('span', { class: 'main', style: 'flex:1' }, `${TYPE_ICON[r.type] || ''} `, term ? r.path : r.name),
@@ -1355,12 +1410,18 @@ route(/^#\/locaties$/, async () => {
     put(tree, ...(out.length ? out : [h('p', { class: 'center muted', style: 'padding:16px' }, rows.length ? 'Niets gevonden.' : 'Nog geen locaties. Maak er een aan, bijvoorbeeld "Stelling A" of "Kast 1".')]));
   };
   q.addEventListener('input', debounce(draw, 150));
-  put(main(), 
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Locaties'),
-      rows.length ? h('button', { onclick: () => labelDialog('locations', { all: 1 }, rows.length) }, '🏷️ Alle labels') : null,
-      canLoc() ? h('button', { class: 'primary', onclick: () => editLocation() }, '+ Nieuwe locatie') : null),
-    h('div', { class: 'card' }, q), tree);
   draw();
+  tree.addEventListener('scroll', () => { locTreeScroll = tree.scrollTop; });
+  requestAnimationFrame(() => { tree.scrollTop = locTreeScroll; });
+  const head = h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Locaties'),
+    rows.length ? h('button', { onclick: () => labelDialog('locations', { all: 1 }, rows.length) }, '🏷️ Alle labels') : null,
+    canLoc() ? h('button', { class: 'primary', onclick: () => editLocation() }, '+ Nieuwe locatie') : null);
+  return h('div', { class: 'loctree' }, head, h('div', { class: 'card' }, q), tree);
+}
+
+route(/^#\/locaties$/, async () => {
+  put(main(), h('div', { class: 'cols side' }, await locationTree(null),
+    isWide() ? h('div', h('div', { class: 'card muted center', style: 'margin-top:52px;padding:40px 16px' }, 'Kies links een locatie om te zien wat er ligt.')) : null));
 });
 
 route(/^#\/locatie\/(\d+)$/, async (id) => {
@@ -1370,8 +1431,10 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
   const parts = l.path.split(' › ');
   const rec = h('input', { type: 'checkbox', checked: recursive, onchange: (e) => { store.set('locrec', e.target.checked); render(); } });
   const showLoc = recursive && l.children.length;
-  put(main(), 
-    h('div', { class: 'crumbs' }, h('a', { href: '#/locaties' }, '← Locaties'), parts.length > 1 ? ` · ${parts.slice(0, -1).join(' › ')}` : ''),
+  // De boom alleen op een breed scherm; op de telefoon ga je terug via "← Locaties"
+  const tree = isWide() ? await locationTree(id) : null;
+  put(main(), h('div', { class: 'cols side' }, tree, h('div', { class: 'locdetail' },
+    h('div', { class: 'crumbs' }, h('a', { href: '#/locaties', class: 'narrow-only' }, '← Locaties'), parts.length > 1 ? [h('span', { class: 'narrow-only' }, ' · '), h('span', { class: 'muted' }, parts.slice(0, -1).join(' › '))] : ''),
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, `${TYPE_ICON[l.type] || ''} ${l.name}`),
       h('button', { onclick: () => labelDialog('locations', { ids: l.id }, 1) }, '🏷️ Label'),
       l.children.length ? h('button', { onclick: () => labelDialog('locations', { tree: l.id }) }, '🏷️ Met sublocaties') : null),
@@ -1397,7 +1460,7 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
       : h('p', { class: 'muted' }, 'Leeg.'),
     h('h2', 'Historie'),
     hist.length ? h('div', { class: 'card tight list' }, hist.map((m) => movementLine(m))) : h('p', { class: 'muted' }, 'Nog geen mutaties.'),
-  );
+  )));
 });
 
 // ================================================================ QR-overzicht
@@ -1802,7 +1865,7 @@ route(/^#\/telling\/(\d+)$/, async (id) => {
   }
 
   function drawAll() { drawHead(); drawScan(); drawHere(); drawReport(); }
-  put(main(), head, scanCard, here, stats, report);
+  put(main(), head, h('div', { class: 'cols' }, h('div', scanCard, here), h('div', stats, report)));
   drawAll();
   if (mayCount() && !('ontouchstart' in window)) codeInput.focus();
   if (mayCount() && secure && store.get('cam', false) && 'ontouchstart' in window) setCam(true);

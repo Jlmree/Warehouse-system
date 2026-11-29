@@ -47,7 +47,11 @@ async function main() {
   const demoCss = `
 .demobar { display: flex; gap: 10px; align-items: center; justify-content: center; flex-wrap: wrap;
   background: var(--warn-bg); color: var(--warn); font-size: .85rem; padding: 6px 16px; text-align: center; }
-.demobar button { min-height: 0; padding: 3px 10px; font-size: .8rem; }`;
+.demobar button { min-height: 0; padding: 3px 10px; font-size: .8rem; }
+@media (min-width: 1100px) {
+  body.withnav .demobar { position: fixed; right: 16px; bottom: 16px; z-index: 40; border-radius: 10px;
+    box-shadow: 0 4px 16px rgba(0,0,0,.2); max-width: 420px; }
+}`;
 
   const html = `<title>Magazijnbeheer demo</title>
 <style>${css}${demoCss}</style>
