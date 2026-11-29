@@ -736,6 +736,7 @@ route(/^#\/scan$/, async () => {
 
     if (act === 'ontvangst') {
       locStep('to', 'Op welke locatie?', 'Scan de locatie waar je het neerlegt.');
+      if (flow.to && flow.fe == null) flow.fe = defaultFe(a, flow.to.id);
       feStep();
       if (a.serial_tracked) {
         if (ready) { flow.expect = 'serialtext'; box.append(stepEl(n++, 'cur', 'Serienummers', h('div', h('div', { class: 'hint' }, 'Nieuwe serienummers typen of scannen. Een eerder uitgegeven nummer komt retour.'), serialText))); }
@@ -1203,7 +1204,7 @@ route(/^#\/fe$/, async () => {
         h('tbody', rows.slice(0, 1000).map((r) => h('tr', { class: 'click', onclick: () => go(`#/artikel/${r.id}`) },
           h('td', h('div', { style: 'font-weight:600' }, r.name), h('div', { class: 'muted small' }, r.article_number)),
           data.fes.map((f) => h('td', { class: 'right nowrap' },
-            missing(r, f.id) > 0 ? h('span', { class: 'badge err', title: `${missing(r, f.id)} minder dan het meeste` }, `${r.q[f.id]} (−${missing(r, f.id)})`) : h('b', r.q[f.id]))))))))
+            missing(r, f.id) > 0 ? h('span', { class: 'badge err', title: `${missing(r, f.id)} minder dan het meeste` }, `${r.q[f.id]}`, h('small', { style: 'margin-left:3px' }, `−${missing(r, f.id)}`)) : h('b', r.q[f.id]))))))))
         : h('p', { class: 'muted' }, onlyDiff.checked ? 'Geen verschillen.' : 'Geen artikelen.'));
   };
   const load = async () => {

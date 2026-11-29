@@ -59,7 +59,8 @@ function drawLabel(doc, item, x, y, w, h, { border = false } = {}) {
     doc.text(item.subtitle, tx, cy, { width: tw, height: lines * small * 1.15, ellipsis: true });
   }
   doc.font('Helvetica').fontSize(small).fillColor('#333333');
-  const footer = [item.code, item.extra].filter(Boolean).join('  ·  ');
+  let footer = [item.code, item.extra].filter(Boolean).join('  ·  ');
+  if (doc.widthOfString(footer) > tw) footer = item.code; // geen afgekapte tekst op kleine labels
   doc.text(footer, tx, y + h - pad - small * 1.1, { width: tw, height: small * 1.2, ellipsis: true, lineBreak: false });
   doc.fillColor('black');
 }
