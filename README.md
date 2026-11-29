@@ -2,6 +2,8 @@
 
 Zelf-gehoste webapp voor magazijnbeheer. Hij houdt bij **hoeveel** er van elk artikel is en **waar** het ligt. Elk artikel, elke locatie en elk stuk met serienummer krijgt een eigen QR-code. Je scant met de camera van je telefoon of met een losse USB- of Bluetooth-scanner.
 
+Huidige versie: **0.1.0**. Zie [CHANGELOG.md](CHANGELOG.md) voor wat er in elke versie zit.
+
 ## Wat zit erin
 
 - **Artikelen**: artikelnummer, benaming, eenheid en minimumvoorraad. Een artikel is óf bulkvoorraad (aantallen per locatie) óf wordt **per serienummer** gevolgd.
