@@ -456,18 +456,28 @@ async function loadLocations(force) {
   return allLocations;
 }
 
-/** Keuzelijst van locaties met zoekfilter. */
+/** Keuzelijst met alle locaties, gegroepeerd per stelling/kast, plus zoeken op naam. */
 function locationSelect(onPick, { exclude } = {}) {
-  const input = h('input', { placeholder: 'Of zoek een locatie op naam…' });
-  const list = h('div', { class: 'pick' });
+  const sel = h('select', { 'aria-label': 'Kies een locatie' });
+  const input = h('input', { type: 'search', placeholder: 'Zoek op naam, bijv. "B plank 2"…' });
   const draw = async () => {
-    const locs = await loadLocations();
-    const q = input.value.toLowerCase();
-    const hits = locs.filter((l) => l.id !== exclude && (!q || l.path.toLowerCase().includes(q) || l.code.toLowerCase() === q)).slice(0, q ? 30 : 0);
-    put(list, ...hits.map((l) => h('button', { type: 'button', onclick: () => onPick(l) }, h('span', `${TYPE_ICON[l.type] || ''} ${l.path}`), h('span', { class: 'muted small mono' }, l.code))));
+    const locs = (await loadLocations()).filter((l) => l.id !== exclude);
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = locs.filter((l) => words.every((w) => l.path.toLowerCase().includes(w) || l.code.toLowerCase() === w));
+    const groups = new Map();
+    for (const l of hits) { const top = l.path.split(' › ')[0]; if (!groups.has(top)) groups.set(top, []); groups.get(top).push(l); }
+    put(sel, h('option', { value: '' }, hits.length ? `— kies een locatie (${hits.length}) —` : '— geen locatie gevonden —'),
+      [...groups].map(([top, ls]) => h('optgroup', { label: top }, ls.map((l) => h('option', { value: l.id }, `${TYPE_ICON[l.type] || ''} ${l.path}`)))));
+    if (hits.length === 1 && words.length) sel.value = String(hits[0].id);
   };
+  sel.addEventListener('change', async () => {
+    const l = (await loadLocations()).find((x) => String(x.id) === sel.value);
+    if (l) onPick(l);
+  });
   input.addEventListener('input', debounce(draw, 120));
-  return h('div', input, list);
+  input.addEventListener('keydown', async (e) => { if (e.key === 'Enter' && sel.value) { e.preventDefault(); sel.dispatchEvent(new Event('change')); } });
+  draw();
+  return h('div', { class: 'locpick' }, sel, input);
 }
 
 const scanPage = { onScan: null, pending: null, pendingAction: null };
@@ -657,7 +667,7 @@ route(/^#\/scan$/, async () => {
       }
       if (ready) {
         flow.expect = 'location'; flow.expectKey = key; flow.locPrompt = prompt;
-        box.append(stepEl(n++, 'cur', label, h('div', h('div', { class: 'hint' }, prompt), locationSelect((l) => { flow[key] = l; draw(); }, { exclude }))));
+        box.append(stepEl(n++, 'cur', label, h('div', h('div', { class: 'hint' }, `${prompt} Of kies hieronder.`), locationSelect((l) => { flow[key] = l; draw(); }, { exclude }))));
       } else box.append(stepEl(n++, '', label));
       ready = false;
       return false;

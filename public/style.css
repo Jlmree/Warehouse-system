@@ -207,3 +207,5 @@ dialog .df { padding: 12px 16px; border-top: 1px solid var(--line); display: fle
 .qrcard { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; height: 100%; }
 .qrcard .qrtext { min-width: 0; overflow-wrap: anywhere; }
 .badge.fe { background: rgba(45,84,136,.1); color: var(--primary); border-color: transparent; }
+.locpick { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.locpick select, .locpick input { width: 100%; }
