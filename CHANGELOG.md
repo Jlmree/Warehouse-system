@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Groot scherm
+- Op een breed scherm (vanaf 1100 pixels) staat het menu links, in groepen: Werk, Voorraad en Beheer. Op een laptop valt er niets meer van het menu af.
+- Pagina's gebruiken de hele breedte, tot 1600 pixels.
+- Overzicht in twee kolommen: links wat je moet doen, rechts de voorraad, force elements en laatste mutaties.
+- Artikelen: een kolom per force element met voorraad / norm (rood onder de norm, groen op norm), plus Locaties en Totaal. Klik op een kolomkop om te sorteren.
+- Locaties: de boom staat links en de gekozen plek rechts, zonder van pagina te wisselen.
+- Artikel, Scannen en Telling in twee kolommen.
+- Sneltoets: met / ga je naar het zoek- of scanveld.
+- Op de telefoon blijft alles zoals het was.
+
 ## [0.1.0] - 2026-11-29
 
 Eerste versie van het magazijnsysteem: een zelf-gehoste webapp (Docker) om bij te houden hoeveel er van elk artikel is en waar het ligt. Scannen gaat met de camera van de telefoon of met een losse USB- of Bluetooth-scanner.

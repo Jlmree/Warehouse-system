@@ -638,3 +638,30 @@ test('verbeteringen: Onderweg, retour, norm per force element, afgewezen-melding
   const m = (await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0];
   assert.deepStrictEqual([m.type, m.quantity, m.note], ['retour', 2, 'Retour van Ploeg 1']);
 });
+
+test('artikellijst: voorraad en norm per force element, sorteren', async (t) => {
+  const { server, call } = await startServer();
+  t.after(() => server.close());
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const kast = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp', norms: { [a]: 5 } })).data.id;
+  const kabel = (await call('POST', '/api/articles', { article_number: '10000000002', name: 'Afzetlint' })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: a, quantity: 3 });
+  await call('POST', '/api/actions/receive', { articleId: kabel, locationId: kast, feId: b, quantity: 7 });
+  await call('POST', '/api/actions/receive', { articleId: kabel, locationId: kast, feId: a, quantity: 1 });
+
+  const rows = (await call('GET', '/api/articles')).data.rows;
+  const l = rows.find((x) => x.id === lamp);
+  assert.deepStrictEqual(l.perFe[a], { qty: 3, norm: 5 });
+  assert.strictEqual(l.perFe[b], undefined);
+  assert.deepStrictEqual(rows.find((x) => x.id === kabel).perFe[b], { qty: 7, norm: 0 });
+
+  const order = async (q) => (await call('GET', '/api/articles?' + q)).data.rows.map((x) => x.name);
+  assert.deepStrictEqual(await order('sort=name'), ['Afzetlint', 'Zaklamp']);
+  assert.deepStrictEqual(await order('sort=number&dir=desc'), ['Afzetlint', 'Zaklamp']);
+  assert.deepStrictEqual(await order('sort=total&dir=desc'), ['Afzetlint', 'Zaklamp']);
+  assert.deepStrictEqual(await order(`sort=fe${a}&dir=desc`), ['Zaklamp', 'Afzetlint']);
+  assert.deepStrictEqual(await order('sort=onzin'), ['Zaklamp', 'Afzetlint']);
+});
