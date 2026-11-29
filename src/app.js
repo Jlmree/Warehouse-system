@@ -667,6 +667,7 @@ function createApp(db) {
   r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
   r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
   r.post('/actions/issue', gebruiker, (req, res) => res.json(inv.issue(db, body(req))));
+  r.post('/actions/reject', gebruiker, (req, res) => res.json(inv.reject(db, body(req))));
   r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
 
   // ------------------------------------------------------------ historie

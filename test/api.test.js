@@ -473,4 +473,24 @@ test('beheerder van een force element: ontvangen en eigen plekken beheren', asyn
 
   const art = (await call('GET', `/api/articles/${lamp}`)).data;
   assert.deepStrictEqual(art.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 5], ['Kast 2 › Plank 1 (Bravo)', 'FE Bravo', 4], ['Onderweg', 'FE Bravo', 1]]);
+  // Afwijzen: alleen de beheerder; het gaat terug naar Alpha op Kast 1, met opmerking
+  assert.strictEqual((await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1 })).status, 403, 'piet mag niet afwijzen');
+  await login('kees');
+  const rj = await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1, note: 'Niet besteld' });
+  assert.strictEqual(rj.status, 200);
+  assert.deepStrictEqual(rj.data, { toLocationId: kast1, toFeId: a });
+  const art2 = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art2.stock.map((s) => [s.location, s.fe, s.quantity]).sort(), [['Kast 1', 'FE Alpha', 6], ['Kast 2 › Plank 1 (Bravo)', 'FE Bravo', 4]]);
+  assert.strictEqual((await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0].note, 'Afgewezen — Niet besteld');
+  assert.strictEqual((await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1 })).status, 400, 'niets meer onderweg');
+  // Serienummer afwijzen
+  await login('jelmer');
+  const radio = (await call('POST', '/api/articles', { article_number: '20000000001', name: 'Portofoon', serial_tracked: true })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: radio, locationId: kast1, feId: a, serials: ['R1'] });
+  const sid = (await call('GET', `/api/articles/${radio}`)).data.serials[0].id;
+  await call('POST', '/api/actions/issue', { serialItemId: sid, toFeId: b });
+  await login('kees');
+  assert.strictEqual((await call('POST', '/api/actions/reject', { serialItemId: sid })).status, 200);
+  const sr = (await call('GET', `/api/articles/${radio}`)).data.serials[0];
+  assert.deepStrictEqual([sr.location_id, sr.fe_id], [kast1, a]);
 });

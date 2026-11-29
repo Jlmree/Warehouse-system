@@ -231,6 +231,44 @@ function checkOnderweg(db, locationId, fe, mayReceive) {
   return true;
 }
 
+/**
+ * Afwijzen van materiaal op "Onderweg": het gaat terug naar het force element dat het stuurde,
+ * op de plek waar het vandaan kwam. Bestaat die plek niet meer, dan blijft het op "Onderweg" voor de afzender.
+ * Bulk: { articleId, feId, quantity }. Serie: { serialItemId }.
+ */
+function reject(db, { articleId, serialItemId, feId, quantity, note, userId, mayReceive }) {
+  return db.tx(() => {
+    const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION)?.id;
+    if (!out) throw bad('Er staat niets onderweg');
+    const back = (m) => {
+      if (!m) throw bad('Niet gevonden wie dit gestuurd heeft');
+      const loc = m.from_location_id && db.prepare('SELECT id FROM locations WHERE id = ?').get(m.from_location_id) ? m.from_location_id : out;
+      return { sender: m.fe_id, loc };
+    };
+    const fullNote = ['Afgewezen', note && String(note).trim()].filter(Boolean).join(' — ');
+    if (serialItemId) {
+      const s = getSerial(db, serialItemId);
+      if (s.status !== 'op_voorraad' || s.location_id !== out) throw bad(`Serienummer ${s.serial_number} staat niet onderweg`);
+      checkOnderweg(db, out, s.fe_id, mayReceive);
+      const { sender, loc } = back(db.prepare("SELECT * FROM movements WHERE type = 'uitgifte' AND serial_item_id = ? AND to_location_id = ? ORDER BY id DESC LIMIT 1").get(s.id, out));
+      db.prepare('UPDATE serial_items SET location_id = ?, fe_id = ? WHERE id = ?').run(loc, sender, s.id);
+      logMovement(db, { userId, type: 'verplaatsing', articleId: s.article_id, serialItemId: s.id, fromLocationId: out, toLocationId: loc, quantity: 1, feId: s.fe_id, toFeId: sender, note: fullNote });
+      return { toLocationId: loc, toFeId: sender };
+    }
+    const a = getArticle(db, articleId);
+    const fe = feIdOf(db, feId);
+    checkOnderweg(db, out, fe, mayReceive);
+    const qty = int(quantity, 'Aantal', { min: 1 });
+    const have = stockQty(db, a.id, out, fe);
+    if (have < qty) throw bad(`Er staan er maar ${have} onderweg`);
+    const { sender, loc } = back(db.prepare("SELECT * FROM movements WHERE type = 'uitgifte' AND article_id = ? AND to_location_id = ? AND to_fe_id = ? ORDER BY id DESC LIMIT 1").get(a.id, out, fe));
+    setStock(db, a.id, out, fe, have - qty);
+    setStock(db, a.id, loc, sender, stockQty(db, a.id, loc, sender) + qty);
+    logMovement(db, { userId, type: 'verplaatsing', articleId: a.id, fromLocationId: out, toLocationId: loc, quantity: qty, feId: fe, toFeId: sender, note: fullNote });
+    return { toLocationId: loc, toFeId: sender };
+  });
+}
+
 /** De plek "Onderweg" (bovenste niveau): uitgegeven aan een ander force element, nog niet ontvangen door de beheerder daarvan. */
 const ISSUED_LOCATION = 'Onderweg';
 function issuedLocation(db) {
@@ -345,6 +383,7 @@ function resolveCode(db, raw) {
 }
 
 module.exports = {
+  reject,
   HttpError, bad, notFound, int,
   getArticle, getLocation, getSerial, createSerial, logMovement, stockQty, setStock,
   feName, feIdOf, feByName, checkFe,

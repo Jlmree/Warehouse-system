@@ -440,32 +440,52 @@ async function incomingCard() {
   if (!bulk.length && !sers.length) return null;
   const n = bulk.reduce((t, b) => t + b.quantity, 0) + sers.length;
   return [h('h2', `📥 Te ontvangen (${n})`),
-    h('p', { class: 'small muted', style: 'margin-top:-6px' }, 'Uitgegeven door een ander force element. Tik op Ontvangen en kies de plek waar je het neerlegt.'),
+    h('p', { class: 'small muted', style: 'margin-top:-6px' }, 'Uitgegeven door een ander force element. Ontvang het op een eigen plek, of wijs het af: dan gaat het terug naar de afzender.'),
     h('div', { class: 'card tight list' },
       bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, `${b.article_number} `, feBadge(b.fe))),
-        h('b', b.quantity), h('button', { class: 'primary', onclick: () => receiveDialog(b, out.id) }, 'Ontvangen'))),
+        h('b', b.quantity), h('div', { class: 'row', style: 'gap:6px;flex-wrap:nowrap' }, h('button', { onclick: () => rejectDialog(b) }, 'Afwijzen'), h('button', { class: 'primary', onclick: () => receiveDialog(b, out.id) }, 'Ontvangen')))),
       sers.map((x) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, `${x.article_number} · SN ${x.serial_number} `, feBadge(x.fe))),
-        h('button', { class: 'primary', onclick: () => receiveDialog(x, out.id) }, 'Ontvangen'))))];
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:nowrap' }, h('button', { onclick: () => rejectDialog(x) }, 'Afwijzen'), h('button', { class: 'primary', onclick: () => receiveDialog(x, out.id) }, 'Ontvangen')))))];
 }
 
 function receiveDialog(item, outId) {
   let target = null;
   const qty = item.serial_number ? null : h('input', { type: 'number', min: 1, max: item.quantity, value: item.quantity, inputmode: 'numeric' });
   const chosen = h('div', { class: 'small' });
+  const note = h('input', { maxlength: 500, placeholder: 'Optioneel, bijv. 1 lamp beschadigd' });
   const pick = locationSelect((l) => { target = l; chosen.textContent = `Naar: ${l.path}`; }, { exclude: outId });
   const ok = async () => {
     if (!target) { toast('Kies eerst een plek', 'err'); return; }
     try {
-      if (item.serial_number) await POST('/actions/move', { serialItemId: item.id, toLocationId: target.id });
-      else await POST('/actions/move', { articleId: item.article_id, fromLocationId: outId, feId: item.fe_id, toLocationId: target.id, quantity: +qty.value });
+      if (item.serial_number) await POST('/actions/move', { serialItemId: item.id, toLocationId: target.id, note: note.value });
+      else await POST('/actions/move', { articleId: item.article_id, fromLocationId: outId, feId: item.fe_id, toLocationId: target.id, quantity: +qty.value, note: note.value });
       closeDialog(); toast('Ontvangen', 'ok'); render();
     } catch (e) { toast(e.message, 'err'); }
   };
   dialog(`Ontvangen: ${item.name}`, h('div', { class: 'stack' },
     h('p', { class: 'small muted', style: 'margin:0' }, `${item.article_number}${item.serial_number ? ` · SN ${item.serial_number}` : ''} · voor ${item.fe}`),
     qty ? h('label', { class: 'f' }, h('span', 'Aantal'), qty) : null,
-    h('div', { class: 'f' }, h('span', 'Op welke plek leg je het neer?'), pick), chosen),
+    h('div', { class: 'f' }, h('span', 'Op welke plek leg je het neer?'), pick), chosen,
+    h('label', { class: 'f' }, h('span', 'Opmerking'), note)),
   [h('button', { onclick: closeDialog }, 'Annuleren'), h('button', { class: 'primary', onclick: ok }, 'Ontvangen')]);
+}
+
+function rejectDialog(item) {
+  const qty = item.serial_number ? null : h('input', { type: 'number', min: 1, max: item.quantity, value: item.quantity, inputmode: 'numeric' });
+  const note = h('input', { maxlength: 500, placeholder: 'Optioneel, bijv. niet besteld' });
+  const ok = async () => {
+    try {
+      const body = item.serial_number ? { serialItemId: item.id, note: note.value } : { articleId: item.article_id, feId: item.fe_id, quantity: +qty.value, note: note.value };
+      await POST('/actions/reject', body);
+      allLocations = null; closeDialog(); toast('Afgewezen: terug naar de afzender', 'ok'); render();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  dialog(`Afwijzen: ${item.name}`, h('div', { class: 'stack' },
+    h('p', { class: 'small muted', style: 'margin:0' }, `${item.article_number}${item.serial_number ? ` · SN ${item.serial_number}` : ''} · voor ${item.fe}`),
+    h('p', { class: 'small', style: 'margin:0' }, 'Het gaat terug naar het force element dat het stuurde, op de plek waar het vandaan kwam.'),
+    qty ? h('label', { class: 'f' }, h('span', 'Aantal'), qty) : null,
+    h('label', { class: 'f' }, h('span', 'Opmerking'), note)),
+  [h('button', { onclick: closeDialog }, 'Annuleren'), h('button', { class: 'danger', onclick: ok }, 'Afwijzen')]);
 }
 
 route(/^#\/?$/, async () => {
