@@ -54,15 +54,23 @@ function loadUser(db) {
     JOIN users u ON u.id = s.user_id
     WHERE s.token = ? AND s.expires_at > ? AND u.active = 1`);
   const feQ = db.prepare('SELECT fe_id FROM user_force_elements WHERE user_id = ?');
+  const mgrQ = db.prepare('SELECT id FROM force_elements WHERE manager_id = ?');
   return (req, _res, next) => {
     const token = parseCookies(req.headers.cookie)[COOKIE];
     req.sessionToken = token;
     req.user = token ? q.get(token, new Date().toISOString()) || null : null;
     if (req.user) {
       // Force elements waarin deze gebruiker mag werken; null = alle (admin altijd alle).
+      // Beheerder van een force element mag daar altijd in werken.
+      const managed = mgrQ.all(req.user.id).map((r) => r.id);
       const ids = req.user.role === 'admin' ? [] : feQ.all(req.user.id).map((r) => r.fe_id);
-      req.user.fes = ids.length ? ids : null;
+      req.user.fes = ids.length ? [...new Set([...ids, ...managed])] : null;
+      req.user.managedFes = managed;
       req.allowedFes = req.user.fes ? new Set(req.user.fes) : null;
+      // Wie mag materiaal ontvangen dat onderweg is naar force element fe
+      const boss = req.user.role === 'admin' || req.user.role === 'beheerder';
+      const mgrOf = db.prepare('SELECT manager_id FROM force_elements WHERE id = ?');
+      req.mayReceive = (fe) => boss || managed.includes(fe) || !mgrOf.get(fe)?.manager_id;
     }
     next();
   };

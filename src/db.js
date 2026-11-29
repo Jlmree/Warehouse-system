@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS force_elements (
   id         INTEGER PRIMARY KEY,
   name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
   notes      TEXT NOT NULL DEFAULT '',
+  manager_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -172,6 +173,11 @@ function migrate(db) {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_movements_issued ON movements(issued_to)');
+  if (!columns(db, 'force_elements').includes('manager_id')) {
+    db.exec('ALTER TABLE force_elements ADD COLUMN manager_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  }
+  // Oude naam van de plek voor materiaal dat naar een ander force element gaat
+  db.exec("UPDATE locations SET name = 'Onderweg' WHERE parent_id IS NULL AND name = 'Uitgegeven' AND NOT EXISTS (SELECT 1 FROM locations WHERE parent_id IS NULL AND name = 'Onderweg')");
 }
 
 function open(file) {

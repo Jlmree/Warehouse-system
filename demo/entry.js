@@ -8,7 +8,7 @@ const express = require('./shims/express');
 const { seed } = require('./seed');
 
 // Verhoog DEMO_VERSION als de voorbeelddata verandert: oude opgeslagen demo's beginnen dan opnieuw.
-const DEMO_VERSION = 5;
+const DEMO_VERSION = 6;
 const DB_KEY = `wms.demo.db.v${DEMO_VERSION}`;
 const COOKIE_KEY = `wms.demo.cookie.v${DEMO_VERSION}`;
 
@@ -37,7 +37,7 @@ window.WMS_DEMO_RESET = () => {
 };
 
 (async () => {
-  for (const old of ['wms.demo.db', 'wms.demo.cookie', ...[1, 2, 3, 4].flatMap((v) => [`wms.demo.db.v${v}`, `wms.demo.cookie.v${v}`])]) store.del(old);
+  for (const old of ['wms.demo.db', 'wms.demo.cookie', ...[1, 2, 3, 4, 5].flatMap((v) => [`wms.demo.db.v${v}`, `wms.demo.cookie.v${v}`])]) store.del(old);
   const SQL = await initSqlJs();
   let saved = null;
   const raw = store.get(DB_KEY);

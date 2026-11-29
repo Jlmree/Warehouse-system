@@ -145,17 +145,20 @@ function receive(db, { articleId, locationId, feId, quantity, serials, note, use
  * Serie: { serialItemId, toLocationId, toFeId? }.
  * Met toFeId gaat het naar een ander force element (overdracht); de locatie mag dan gelijk blijven.
  */
-function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId, toFeId, quantity, note, userId, allowed }) {
+function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId, toFeId, quantity, note, userId, allowed, mayReceive }) {
   return db.tx(() => {
     getLocation(db, toLocationId);
+    const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION);
+    if (out && Number(toLocationId) === out.id) throw bad('Naar "Onderweg" gaat het alleen via Uitgeven aan een force element');
     if (serialItemId) {
       const s = getSerial(db, serialItemId);
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
       const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? s.fe_id : feIdOf(db, toFeId);
-      checkFe(db, allowed, s.fe_id); checkFe(db, allowed, tfe);
+      const recv = checkOnderweg(db, s.location_id, s.fe_id, mayReceive);
+      if (!recv) { checkFe(db, allowed, s.fe_id); checkFe(db, allowed, tfe); }
       if (s.location_id === Number(toLocationId) && tfe === s.fe_id) throw bad('Dit stuk ligt al op deze locatie');
       db.prepare('UPDATE serial_items SET location_id = ?, fe_id = ? WHERE id = ?').run(toLocationId, tfe, s.id);
-      logMovement(db, { userId, type: 'verplaatsing', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, toLocationId, quantity: 1, feId: s.fe_id, toFeId: tfe, note });
+      logMovement(db, { userId, type: 'verplaatsing', articleId: s.article_id, serialItemId: s.id, fromLocationId: s.location_id, toLocationId, quantity: 1, feId: s.fe_id, toFeId: tfe, note: recv ? ['Ontvangen', note].filter(Boolean).join(' — ') : note });
       return {};
     }
     const a = getArticle(db, articleId);
@@ -163,14 +166,15 @@ function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId,
     getLocation(db, fromLocationId);
     const fe = feIdOf(db, feId);
     const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? fe : feIdOf(db, toFeId);
-    checkFe(db, allowed, fe); checkFe(db, allowed, tfe);
+    const recv = checkOnderweg(db, fromLocationId, fe, mayReceive);
+    if (!recv) { checkFe(db, allowed, fe); checkFe(db, allowed, tfe); }
     if (Number(fromLocationId) === Number(toLocationId) && fe === tfe) throw bad('Van- en naar-locatie zijn gelijk');
     const qty = int(quantity, 'Aantal', { min: 1 });
     const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op de bronlocatie liggen er maar ${have}`);
     setStock(db, a.id, fromLocationId, fe, have - qty);
     setStock(db, a.id, toLocationId, tfe, stockQty(db, a.id, toLocationId, tfe) + qty);
-    logMovement(db, { userId, type: 'verplaatsing', articleId: a.id, fromLocationId, toLocationId, quantity: qty, feId: fe, toFeId: tfe, note });
+    logMovement(db, { userId, type: 'verplaatsing', articleId: a.id, fromLocationId, toLocationId, quantity: qty, feId: fe, toFeId: tfe, note: recv ? ['Ontvangen', note].filter(Boolean).join(' — ') : note });
     return {};
   });
 }
@@ -179,9 +183,9 @@ function move(db, { articleId, serialItemId, fromLocationId, toLocationId, feId,
  * Uitgifte. Bulk: { articleId, fromLocationId, feId, quantity }.
  * Serie: { serialItemId, issuedTo }.
  */
-function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quantity, issuedTo, note, userId, allowed }) {
+function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quantity, issuedTo, note, userId, allowed, mayReceive }) {
   return db.tx(() => {
-    // Uitgeven aan een ander force element: het blijft voorraad van dat force element, op de plek "Uitgegeven".
+    // Uitgeven aan een ander force element: het wordt voorraad van dat force element, eerst op de plek "Onderweg".
     const tfe = toFeId === undefined || toFeId === null || toFeId === '' ? 0 : feIdOf(db, toFeId);
     const to = tfe ? feName(db, tfe) : String(issuedTo || '').trim();
     const fullNote = [to && `Aan: ${to}`, note].filter(Boolean).join(' — ');
@@ -189,7 +193,7 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quan
     if (serialItemId) {
       const s = getSerial(db, serialItemId);
       if (s.status !== 'op_voorraad') throw bad(`Serienummer ${s.serial_number} is niet op voorraad`);
-      checkFe(db, allowed, s.fe_id);
+      if (!checkOnderweg(db, s.location_id, s.fe_id, mayReceive)) checkFe(db, allowed, s.fe_id);
       if (tfe) {
         if (tfe === s.fe_id) throw bad(`Serienummer ${s.serial_number} hoort al bij ${to}`);
         db.prepare('UPDATE serial_items SET location_id = ?, fe_id = ? WHERE id = ?').run(out, tfe, s.id);
@@ -204,7 +208,7 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quan
     if (a.serial_tracked) throw bad('Dit artikel heeft serienummers: scan of kies het serienummer');
     getLocation(db, fromLocationId);
     const fe = feIdOf(db, feId);
-    checkFe(db, allowed, fe);
+    if (!checkOnderweg(db, fromLocationId, fe, mayReceive)) checkFe(db, allowed, fe);
     const qty = int(quantity, 'Aantal', { min: 1 });
     const have = stockQty(db, a.id, fromLocationId, fe);
     if (have < qty) throw bad(`Op deze locatie liggen er maar ${have}`);
@@ -216,12 +220,23 @@ function issue(db, { articleId, serialItemId, fromLocationId, feId, toFeId, quan
   });
 }
 
-/** De plek "Uitgegeven" (bovenste niveau) voor materiaal dat aan een ander force element is uitgegeven. */
-const ISSUED_LOCATION = 'Uitgegeven';
+/** Materiaal op "Onderweg" mag alleen de ontvanger (beheerder van dat force element) weghalen. */
+function checkOnderweg(db, locationId, fe, mayReceive) {
+  const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION);
+  if (!out || Number(locationId) !== out.id) return false;
+  if (mayReceive && !mayReceive(fe)) {
+    const m = db.prepare('SELECT u.display_name, u.username FROM force_elements f JOIN users u ON u.id = f.manager_id WHERE f.id = ?').get(fe);
+    throw new HttpError(403, `Alleen de beheerder van ${feName(db, fe)}${m ? ` (${m.display_name || m.username})` : ''} mag dit ontvangen`);
+  }
+  return true;
+}
+
+/** De plek "Onderweg" (bovenste niveau): uitgegeven aan een ander force element, nog niet ontvangen door de beheerder daarvan. */
+const ISSUED_LOCATION = 'Onderweg';
 function issuedLocation(db) {
   const r = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION);
   if (r) return r.id;
-  const id = Number(db.prepare("INSERT INTO locations (name, type, notes) VALUES (?, 'overig', ?)").run(ISSUED_LOCATION, 'Materiaal dat aan een ander force element is uitgegeven').lastInsertRowid);
+  const id = Number(db.prepare("INSERT INTO locations (name, type, notes) VALUES (?, 'overig', ?)").run(ISSUED_LOCATION, 'Uitgegeven aan een ander force element; de beheerder daarvan ontvangt het en legt het op een plek').lastInsertRowid);
   db.assignCode('locations', id);
   return id;
 }

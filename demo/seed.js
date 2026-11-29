@@ -89,6 +89,14 @@ async function seed(fetchFn) {
   const radio = await call('GET', `/articles/${ids['20000500310']}`);
   await call('POST', '/actions/issue', { serialItemId: radio.serials.find((s) => s.fe_id === fe['FE Charlie']).id, issuedTo: 'J. de Vries' });
   await call('POST', '/actions/count', { articleId: ids['10000400047'], locationId: loc['Stelling A/Plank 4'], feId: fe['FE Alpha'], countedQuantity: 14, note: 'Maandtelling' });
+
+  // Elk force element heeft een eigen beheerder (wachtwoord demo1234)
+  for (const [username, displayName, feName] of [['alpha', 'Beheerder Alpha', 'FE Alpha'], ['bravo', 'Beheerder Bravo', 'FE Bravo'], ['charlie', 'Beheerder Charlie', 'FE Charlie']]) {
+    const { id } = await call('POST', '/users', { username, displayName, password: 'demo1234', role: 'gebruiker', feIds: [fe[feName]] });
+    await call('PUT', `/force-elements/${fe[feName]}`, { manager_id: id });
+  }
+  // Alpha stuurt 2 werklampen naar Bravo: die staan onderweg tot de beheerder van Bravo ze ontvangt
+  await call('POST', '/actions/issue', { articleId: ids['10000400007'], fromLocationId: loc['Stelling A/Plank 3'], feId: fe['FE Alpha'], quantity: 2, toFeId: fe['FE Bravo'], note: 'Uitgeleend voor oefening' });
 }
 
 module.exports = { seed };

@@ -116,6 +116,13 @@ async function loadRecipients(force) {
   if (!RECIPIENTS || force) RECIPIENTS = (await GET('/recipients')).rows;
   return RECIPIENTS;
 }
+/** Mag locaties beheren: magazijnbeheerder of beheerder van een force element (de server bewaakt welke). */
+const canLoc = () => can('beheerder') || !!state.user?.managedFes?.length;
+const isBoss = () => can('beheerder');
+const ONDERWEG = 'Onderweg';
+/** Mag materiaal op "Onderweg" voor dit force element ontvangen. */
+const mayReceive = (feId) => isBoss() || (state.user?.managedFes || []).includes(feId) || !FES?.find((f) => f.id === feId)?.manager_id;
+
 const KIND_ICON = { 'force element': '◫', persoon: '👤', ploeg: '👥', eenheid: '🎖️', overig: '•' };
 const feNameOf = (id) => (id ? FES?.find((f) => f.id === Number(id))?.name || `FE #${id}` : '');
 /** Mag de ingelogde gebruiker in dit force element werken? (null = geen beperking) */
@@ -422,11 +429,52 @@ function movementLine(m, { showArticle = true } = {}) {
     h('div', { class: 'q' }, qty));
 }
 
+/** Materiaal dat andere force elements naar mij sturen (plek "Onderweg"), met knop Ontvangen. */
+async function incomingCard() {
+  const locs = await loadLocations(true);
+  const out = locs.find((l) => l.path === ONDERWEG);
+  if (!out) return null;
+  const det = await GET(`/locations/${out.id}`);
+  const mine = (x) => mayReceive(x.fe_id) && (isBoss() || (state.user.managedFes || []).includes(x.fe_id));
+  const bulk = det.bulk.filter(mine); const sers = det.serials.filter(mine);
+  if (!bulk.length && !sers.length) return null;
+  const n = bulk.reduce((t, b) => t + b.quantity, 0) + sers.length;
+  return [h('h2', `📥 Te ontvangen (${n})`),
+    h('p', { class: 'small muted', style: 'margin-top:-6px' }, 'Uitgegeven door een ander force element. Tik op Ontvangen en kies de plek waar je het neerlegt.'),
+    h('div', { class: 'card tight list' },
+      bulk.map((b) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, b.name), h('div', { class: 's' }, `${b.article_number} `, feBadge(b.fe))),
+        h('b', b.quantity), h('button', { class: 'primary', onclick: () => receiveDialog(b, out.id) }, 'Ontvangen'))),
+      sers.map((x) => h('div', { class: 'item' }, h('div', { class: 'main' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, `${x.article_number} · SN ${x.serial_number} `, feBadge(x.fe))),
+        h('button', { class: 'primary', onclick: () => receiveDialog(x, out.id) }, 'Ontvangen'))))];
+}
+
+function receiveDialog(item, outId) {
+  let target = null;
+  const qty = item.serial_number ? null : h('input', { type: 'number', min: 1, max: item.quantity, value: item.quantity, inputmode: 'numeric' });
+  const chosen = h('div', { class: 'small' });
+  const pick = locationSelect((l) => { target = l; chosen.textContent = `Naar: ${l.path}`; }, { exclude: outId });
+  const ok = async () => {
+    if (!target) { toast('Kies eerst een plek', 'err'); return; }
+    try {
+      if (item.serial_number) await POST('/actions/move', { serialItemId: item.id, toLocationId: target.id });
+      else await POST('/actions/move', { articleId: item.article_id, fromLocationId: outId, feId: item.fe_id, toLocationId: target.id, quantity: +qty.value });
+      closeDialog(); toast('Ontvangen', 'ok'); render();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  dialog(`Ontvangen: ${item.name}`, h('div', { class: 'stack' },
+    h('p', { class: 'small muted', style: 'margin:0' }, `${item.article_number}${item.serial_number ? ` · SN ${item.serial_number}` : ''} · voor ${item.fe}`),
+    qty ? h('label', { class: 'f' }, h('span', 'Aantal'), qty) : null,
+    h('div', { class: 'f' }, h('span', 'Op welke plek leg je het neer?'), pick), chosen),
+  [h('button', { onclick: closeDialog }, 'Annuleren'), h('button', { class: 'primary', onclick: ok }, 'Ontvangen')]);
+}
+
 route(/^#\/?$/, async () => {
   const [d, fes] = await Promise.all([GET('/dashboard'), loadFes(true)]);
   const c = d.counts;
+  const incoming = can('gebruiker') ? await incomingCard() : null;
   put(main(), 
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overzicht'), h('a', { class: 'btn primary', href: '#/scan' }, '⌖ Scannen')),
+    incoming,
     h('div', { class: 'grid' },
       h('a', { class: 'tile', href: '#/artikelen', style: 'text-decoration:none;color:inherit' }, h('div', { class: 'n' }, c.articles), h('div', { class: 'l' }, 'artikelen')),
       h('div', { class: 'tile' }, h('div', { class: 'n' }, c.bulkUnits + c.serialsInStock), h('div', { class: 'l' }, 'stuks op voorraad')),
@@ -643,9 +691,9 @@ route(/^#\/scan$/, async () => {
 
   // ---------- acties
   /** Voorraadregels (locatie + force element) waarin de gebruiker mag werken. */
-  const myStock = (a) => a.stock.filter((s) => canFe(s.fe_id));
+  const myStock = (a) => a.stock.filter((s) => (s.location === ONDERWEG ? mayReceive(s.fe_id) : canFe(s.fe_id)));
   const fromOf = (s) => ({ id: s.location_id, path: s.location, fe_id: s.fe_id, fe: s.fe, quantity: s.quantity });
-  // Force element als ontvanger: dan blijft het voorraad van dat force element (plek "Uitgegeven")
+  // Force element als ontvanger: dan wordt het voorraad van dat force element (eerst op "Onderweg")
   const targetFe = () => {
     const r = (RECIPIENTS || []).find((x) => x.kind === 'force element' && x.name.toLowerCase() === String(flow.issuedTo || '').toLowerCase());
     return r ? (FES || []).find((f) => f.name.toLowerCase() === r.name.toLowerCase())?.id ?? null : null;
@@ -807,7 +855,10 @@ route(/^#\/scan$/, async () => {
         if (flow.recipientOther) setTimeout(() => $('.step input[placeholder^="Uitgegeven aan"]')?.focus(), 30);
       });
       return h('div', h('div', { class: 'hint' }, 'Scan de QR-code van de ontvanger, of kies hieronder.'), h('div', { class: 'locpick' }, sel, other),
-        known?.kind === 'force element' ? h('div', { class: 'notice ok small', style: 'margin-top:6px' }, `Blijft in de voorraad van ${known.name}, op de plek "Uitgegeven". Je ziet het terug in de vergelijking.`) : null);
+        known?.kind === 'force element' ? (() => {
+          const f = (FES || []).find((x) => x.name.toLowerCase() === known.name.toLowerCase());
+          return h('div', { class: 'notice ok small', style: 'margin-top:6px' }, `Gaat naar ${known.name} en staat daar op "${ONDERWEG}" tot ${f?.manager ? `de beheerder (${f.manager})` : 'iemand van dat force element'} het ontvangt en op een plek legt. Het telt al mee in de vergelijking.`);
+        })() : null);
     };
     const serialText = h('textarea', { placeholder: 'Serienummers, één per regel (of scan ze achter elkaar)' }, flow.serialText || '');
     serialText.addEventListener('input', () => { flow.serialText = serialText.value; });
@@ -1175,7 +1226,7 @@ route(/^#\/locaties$/, async () => {
   put(main(), 
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Locaties'),
       rows.length ? h('button', { onclick: () => labelDialog('locations', { all: 1 }, rows.length) }, '🏷️ Alle labels') : null,
-      can('beheerder') ? h('button', { class: 'primary', onclick: () => editLocation() }, '+ Nieuwe locatie') : null),
+      canLoc() ? h('button', { class: 'primary', onclick: () => editLocation() }, '+ Nieuwe locatie') : null),
     h('div', { class: 'card' }, q), tree);
   draw();
 });
@@ -1197,7 +1248,7 @@ route(/^#\/locatie\/(\d+)$/, async (id) => {
       h('div', h('span', { class: 'muted' }, 'QR-code: '), h('b', { class: 'mono' }, l.code)),
       h('div', h('span', { class: 'muted' }, 'Pad: '), l.path),
       l.notes ? h('div', h('span', { class: 'muted' }, 'Opmerking: '), l.notes) : null)),
-    can('beheerder') ? h('div', { class: 'row', style: 'margin-bottom:12px' },
+    canLoc() && l.name !== ONDERWEG ? h('div', { class: 'row', style: 'margin-bottom:12px' },
       h('button', { onclick: () => editLocation(null, l.id) }, '+ Sublocatie'),
       h('button', { onclick: () => bulkLocations(l) }, '+ Meerdere (Plank 1–n)'),
       h('button', { onclick: () => editLocation(l) }, '✏️ Bewerken'),
@@ -1253,8 +1304,11 @@ route(/^#\/qr$/, async () => {
 
 // ================================================================ force elements
 async function editFe(f) {
+  const users = await GET('/users/options').catch(() => []);
   formDialog(f ? `Force element ${f.name}` : 'Nieuw force element', [
     { name: 'name', label: 'Naam', value: f?.name, placeholder: 'bijv. FE Alpha' },
+    { name: 'manager_id', label: 'Beheerder (ontvangt wat andere force elements sturen en beheert de eigen plekken)', type: 'select', value: f?.manager_id ?? '',
+      options: [{ value: '', label: '— geen —' }, ...users.map((u) => ({ value: u.id, label: `${u.display_name || u.username} (${u.username})` }))] },
     { name: 'notes', label: 'Opmerking', type: 'textarea', value: f?.notes },
   ], async (v) => {
     if (f) await PUT(`/force-elements/${f.id}`, v); else await POST('/force-elements', v);
@@ -1307,7 +1361,8 @@ route(/^#\/fe$/, async () => {
       can('beheerder') ? h('button', { class: 'primary', onclick: () => editFe() }, '+ Nieuw force element') : null),
     h('p', { class: 'muted small' }, 'Een force element is een set materiaal die bij elkaar hoort. Hetzelfde artikel kan in meerdere force elements liggen; de voorraad blijft per force element gescheiden.'),
     fes.length ? h('div', { class: 'card tight list' }, fes.map((f) => h('div', { class: 'item' },
-      h('div', { class: 'main' }, h('div', { class: 't' }, f.name), h('div', { class: 's' }, `${f.articles} artikelen · ${f.units} stuks op voorraad${f.issued ? ` · ${f.issued} uitgegeven` : ''}`, f.notes ? ` · ${f.notes}` : '')),
+      h('div', { class: 'main' }, h('div', { class: 't' }, f.name), h('div', { class: 's' }, `${f.articles} artikelen · ${f.units} stuks op voorraad${f.issued ? ` · ${f.issued} uitgegeven` : ''}`, f.notes ? ` · ${f.notes}` : ''),
+        h('div', { class: 's' }, f.manager ? `Beheerder: ${f.manager}` : 'Geen beheerder', f.incoming ? [' · ', h('span', { class: 'badge warn' }, `${f.incoming} onderweg`)] : null)),
       h('button', { onclick: () => { store.set('artfe', String(f.id)); go('#/artikelen'); } }, 'Artikelen'),
       h('button', { onclick: () => labelDialog('articles', { all: 1, fe: f.id }) }, '🏷️'),
       can('beheerder') ? h('button', { class: 'link', title: 'Bewerken', onclick: () => editFe(f) }, '✏️') : null)),

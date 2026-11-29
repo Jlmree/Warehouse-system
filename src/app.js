@@ -152,17 +152,34 @@ function createApp(db) {
       + (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'op_voorraad') AS units,
     (SELECT COUNT(*) FROM serial_items WHERE fe_id = f.id AND status = 'uitgegeven') AS issued`;
   r.get('/force-elements', lezer, (_req, res) => {
-    const rows = db.prepare(`SELECT f.*, ${FE_STATS} FROM force_elements f`).all()
+    const rows = db.prepare(`SELECT f.*, ${FE_STATS},
+        (SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = f.manager_id) AS manager,
+        (SELECT COALESCE(SUM(st.quantity), 0) FROM stock st JOIN locations l ON l.id = st.location_id WHERE st.fe_id = f.id AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}')
+          + (SELECT COUNT(*) FROM serial_items s JOIN locations l ON l.id = s.location_id WHERE s.fe_id = f.id AND s.status = 'op_voorraad' AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}') AS incoming
+      FROM force_elements f`).all()
       .sort((a, b) => a.name.localeCompare(b.name, 'nl', { numeric: true }));
     const none = db.prepare(`SELECT 0 AS id, '' AS name, ${FE_STATS.replace(/f\.id/g, '0')}`).get();
     res.json({ rows, none });
+  });
+
+  /** Beheerder van een force element: een actieve gebruiker die mag muteren (geen lezer). */
+  const managerOf = (v) => {
+    const id = idOrNull(v);
+    if (!id) return null;
+    const u = db.prepare('SELECT role, active FROM users WHERE id = ?').get(id);
+    if (!u || !u.active) throw inv.bad('Gebruiker niet gevonden');
+    if (u.role === 'lezer') throw inv.bad('Een lezer kan geen beheerder van een force element zijn. Geef hem eerst de rol Gebruiker.');
+    return id;
+  };
+  r.get('/users/options', beheerder, (_req, res) => {
+    res.json(db.prepare("SELECT id, username, display_name, role FROM users WHERE active = 1 AND role != 'lezer' ORDER BY COALESCE(NULLIF(display_name, ''), username)").all());
   });
 
   r.post('/force-elements', beheerder, (req, res) => {
     const name = str(req.body.name, 100);
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ?').get(name)) throw inv.bad('Dit force element bestaat al');
-    const id = Number(db.prepare('INSERT INTO force_elements (name, notes) VALUES (?, ?)').run(name, str(req.body.notes, 1000)).lastInsertRowid);
+    const id = Number(db.prepare('INSERT INTO force_elements (name, notes, manager_id) VALUES (?, ?, ?)').run(name, str(req.body.notes, 1000), managerOf(req.body.manager_id)).lastInsertRowid);
     ensureFeRecipients();
     res.json({ id });
   });
@@ -175,7 +192,8 @@ function createApp(db) {
     if (!name) throw inv.bad('Naam is verplicht');
     if (db.prepare('SELECT 1 FROM force_elements WHERE name = ? AND id != ?').get(name, id)) throw inv.bad('Dit force element bestaat al');
     db.tx(() => {
-      db.prepare('UPDATE force_elements SET name = ?, notes = ? WHERE id = ?').run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, id);
+      db.prepare('UPDATE force_elements SET name = ?, notes = ?, manager_id = ? WHERE id = ?')
+        .run(name, req.body.notes != null ? str(req.body.notes, 1000) : f.notes, req.body.manager_id !== undefined ? managerOf(req.body.manager_id) : f.manager_id, id);
       if (name !== f.name && !db.prepare('SELECT 1 FROM recipients WHERE name = ? AND name != ?').get(name, f.name)) {
         // De ontvanger met dezelfde naam gaat mee, met uitgegeven spullen en historie
         db.prepare("UPDATE recipients SET name = ? WHERE name = ? AND kind = 'force element'").run(name, f.name);
@@ -512,12 +530,36 @@ function createApp(db) {
     }
   }
 
-  r.post('/locations', beheerder, (req, res) => {
+  // Locaties beheren: beheerder/admin, of de beheerder van een force element.
+  // Die laatste niet waar materiaal van een ander force element ligt.
+  const isBoss = (req) => req.user.role === 'admin' || req.user.role === 'beheerder';
+  const locEditor = (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Niet ingelogd' });
+    if (isBoss(req) || req.user.managedFes?.length) return next();
+    return res.status(403).json({ error: 'Onvoldoende rechten' });
+  };
+  const checkLocOpen = (req, locId) => {
+    if (isBoss(req) || locId == null) return;
+    const ids = inv.descendantIds(db, Number(locId));
+    const ph = ids.map(() => '?').join(',');
+    const own = req.user.managedFes;
+    const other = db.prepare(`SELECT DISTINCT fe_id FROM (
+        SELECT fe_id FROM stock WHERE location_id IN (${ph}) AND quantity > 0
+        UNION SELECT fe_id FROM serial_items WHERE location_id IN (${ph}) AND status = 'op_voorraad')`).all(...ids, ...ids)
+      .map((r) => r.fe_id).filter((f) => !own.includes(f));
+    if (other.length) {
+      const names = other.map((f) => (f ? inv.feName(db, f) : 'zonder force element'));
+      throw new inv.HttpError(403, `Hier ligt materiaal van ${names.join(', ')}. Dat mag alleen de magazijnbeheerder wijzigen.`);
+    }
+  };
+
+  r.post('/locations', locEditor, (req, res) => {
     const name = str(req.body.name, 120);
     if (!name) throw inv.bad('Naam is verplicht');
     const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
     const parent = idOrNull(req.body.parent_id);
     checkParent(parent);
+    checkLocOpen(req, parent);
     if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ?').get(name, parent)) {
       throw inv.bad('Er bestaat hier al een locatie met die naam');
     }
@@ -531,7 +573,7 @@ function createApp(db) {
   });
 
   // Meerdere sublocaties tegelijk, bijv. "Plank 1" t/m "Plank 6".
-  r.post('/locations/bulk', beheerder, (req, res) => {
+  r.post('/locations/bulk', locEditor, (req, res) => {
     const prefix = str(req.body.prefix, 100);
     const from = inv.int(req.body.from, 'Van', { min: 0 });
     const to = inv.int(req.body.to, 'Tot', { min: 0 });
@@ -540,6 +582,7 @@ function createApp(db) {
     const type = LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig';
     const parent = idOrNull(req.body.parent_id);
     checkParent(parent);
+    checkLocOpen(req, parent);
     const ids = db.tx(() => {
       const out = [];
       for (let i = from; i <= to; i++) {
@@ -554,13 +597,15 @@ function createApp(db) {
     res.json({ ids });
   });
 
-  r.put('/locations/:id', beheerder, (req, res) => {
+  r.put('/locations/:id', locEditor, (req, res) => {
     const l = inv.getLocation(db, req.params.id);
+    checkLocOpen(req, l.id);
     const name = req.body.name != null ? str(req.body.name, 120) : l.name;
     if (!name) throw inv.bad('Naam is verplicht');
     const type = req.body.type != null ? (LOCATION_TYPES.includes(req.body.type) ? req.body.type : 'overig') : l.type;
     const parent = req.body.parent_id !== undefined ? idOrNull(req.body.parent_id) : l.parent_id;
     checkParent(parent, l.id);
+    if (parent !== l.parent_id) checkLocOpen(req, parent);
     if (db.prepare('SELECT 1 FROM locations WHERE name = ? COLLATE NOCASE AND parent_id IS ? AND id != ?').get(name, parent, l.id)) {
       throw inv.bad('Er bestaat hier al een locatie met die naam');
     }
@@ -569,8 +614,9 @@ function createApp(db) {
     res.json({ ok: true });
   });
 
-  r.delete('/locations/:id', beheerder, (req, res) => {
+  r.delete('/locations/:id', locEditor, (req, res) => {
     const l = locationDetail(req.params.id, false);
+    checkLocOpen(req, l.id);
     if (l.children.length) throw inv.bad('Deze locatie heeft nog sublocaties');
     if (l.bulk.length || l.serials.length) throw inv.bad('Op deze locatie ligt nog voorraad');
     db.tx(() => {
@@ -616,6 +662,7 @@ function createApp(db) {
     note: str(req.body.note, 500),
     userId: req.user.id,
     allowed: req.allowedFes,
+    mayReceive: req.mayReceive,
   });
   r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
   r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
