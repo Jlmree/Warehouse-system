@@ -12,6 +12,9 @@ Zelf-gehoste webapp voor magazijnbeheer. Hij houdt bij **hoeveel** er van elk ar
 - **Historie**: elke mutatie wordt bewaard, met wie, wanneer, van waar naar waar en hoeveel.
 - **Minimumvoorraad**: op het overzicht zie je welke artikelen onder het minimum zitten.
 - **Tellingen** (telronde): kies wat je telt (het hele magazijn, een stelling of kast, eventueel één force element), scan per plek de plek en daarna elk product (elke scan telt 1 op, aantallen zijn ook aan te passen) en de serienummer-labels. Je ziet meteen wat klopt, wat meer of minder is en welke plekken nog niet geteld zijn. Download het resultaat als Excel (tabbladen Telling, Serienummers, Plekken en Info). De voorraad verandert pas als de magazijnbeheerder op *Verschillen verwerken* drukt.
+- **Norm per force element**: per artikel stel je in wat elke set hoort te hebben. Het overzicht toont wat onder de norm is (eigen force element bovenaan) en de vergelijking zet elk force element tegen de norm.
+- **Retour**: wat zonder serienummer aan iemand is uitgegeven, neem je terug met *Retour* (ontvanger scannen of kiezen); het gaat dan van diens lijst af. Een uitgegeven serienummer komt retour door het te ontvangen.
+- **Direct tellen** (voorraad meteen aanpassen) mag de magazijnbeheerder en de beheerder van dat force element. Anderen tellen via *Tellingen*; daar tik je per plek op *Plek klaar* en pas dan telt wat niet gescand is als 0.
 - **Excel-import** met een voorbeeld vooraf, en **Excel-export** van voorraad, een overzicht per force element, serienummers, locaties en historie.
 - **QR-labels als PDF**: kleine stickers op A4-vellen (65, 40, 24 of 84 per vel) of één label per pagina voor een labelprinter. Al gebruikte stickers op een vel kun je overslaan.
 - **Gebruikers met rollen**: admin, beheerder, gebruiker (scannen/muteren) en lezer (alleen kijken).

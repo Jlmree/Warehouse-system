@@ -277,8 +277,20 @@ test('force elements: identieke groepen, rechten en vergelijken', async (t) => {
   await call('POST', '/api/login', { username: 'piet', password: 'wachtwoord1' });
   assert.deepStrictEqual((await call('GET', '/api/me')).data.fes, [f2]);
   assert.strictEqual((await call('GET', `/api/articles/${band.id}`)).status, 200, 'bekijken mag altijd');
+  // Direct tellen mag een gewone gebruiker niet (die gebruikt Tellingen)
+  const nc = await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f2, countedQuantity: 1 });
+  assert.strictEqual(nc.status, 403);
+  assert.match(nc.data.error, /Tellingen/);
+  // ... de beheerder van FE 2 wel
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'jelmer', password: 'geheim123' });
+  const pietId = (await call('GET', '/api/users')).data.find((u) => u.username === 'piet').id;
+  await call('PUT', `/api/users/${pietId}`, { manages: [f2] });
+  assert.deepStrictEqual((await call('GET', '/api/users')).data.find((u) => u.username === 'piet').manages, [f2]);
+  await call('POST', '/api/logout', {});
+  await call('POST', '/api/login', { username: 'piet', password: 'wachtwoord1' });
   assert.strictEqual((await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f2, countedQuantity: 1 })).status, 200);
-  const no = await call('POST', '/api/actions/count', { articleId: band.id, locationId: p1, feId: f1, countedQuantity: 1 });
+  const no = await call('POST', '/api/actions/receive', { articleId: band.id, locationId: p1, feId: f1, quantity: 1 });
   assert.strictEqual(no.status, 403);
   assert.ok(no.data.error.includes('FE 1'));
   assert.strictEqual((await call('POST', '/api/actions/move', { articleId: band.id, fromLocationId: p1, feId: f2, toLocationId: p1, toFeId: f1, quantity: 1 })).status, 403, 'niet naar een ander force element');
@@ -526,7 +538,12 @@ test('telling: plekken en producten scannen, verschillen, Excel en verwerken', a
   assert.ok((await cnt({ locationId: p1, serialItemId: sers[0].id })).data.already);
   assert.strictEqual((await cnt({ locationId: kast })).status, 400, 'kast hoort niet bij deze telling');
 
+  // Nog niet klaar: niets telt als 0
   let rep = (await call('GET', `/api/stocktakes/${id}`)).data;
+  assert.strictEqual(rep.rows.find((r) => r.location_id === p1 && r.fe_id === b).status, 'bezig');
+  assert.strictEqual(rep.serials.find((s) => s.serial_item_id === sers[1].id).status, 'bezig');
+  await cnt({ locationId: p1, done: true });
+  rep = (await call('GET', `/api/stocktakes/${id}`)).data;
   const line = (loc, art, fe) => rep.rows.find((r) => r.location_id === loc && r.article_id === art && r.fe_id === fe);
   assert.strictEqual(line(p1, lamp, a).status, 'klopt');
   assert.deepStrictEqual([line(p1, lamp, b).counted, line(p1, lamp, b).diff, line(p1, lamp, b).status], [1, -1, 'minder']);
@@ -537,6 +554,7 @@ test('telling: plekken en producten scannen, verschillen, Excel en verwerken', a
 
   // Plank 2: helm 6 (één meer)
   await cnt({ locationId: p2, articleId: helm, add: 6 });
+  await cnt({ locationId: p2, done: true });
   const x = await call('GET', `/api/stocktakes/${id}/export`, undefined, { raw: true });
   assert.strictEqual(x.status, 200);
   assert.match(x.headers.get('content-disposition'), /Stelling-A-november/);
@@ -561,4 +579,62 @@ test('telling: plekken en producten scannen, verschillen, Excel en verwerken', a
   assert.strictEqual((await call('GET', `/api/articles/${helm}`)).data.stock[0].quantity, 6);
   assert.strictEqual((await call('GET', '/api/stocktakes')).data.rows[0].status, 'verwerkt');
   assert.strictEqual((await call('DELETE', `/api/stocktakes/${id}`)).status, 400);
+});
+
+test('verbeteringen: Onderweg, retour, norm per force element, afgewezen-melding, eigen telling', async (t) => {
+  const { server, call, setCookie } = await startServer();
+  t.after(() => server.close());
+  const login = async (u, pw = 'geheim123') => { setCookie(''); assert.strictEqual((await call('POST', '/api/login', { username: u, password: pw })).status, 200); };
+  await call('POST', '/api/setup', { username: 'jelmer', password: 'geheim123' });
+  const kast = (await call('POST', '/api/locations', { name: 'Kast 1', type: 'kast' })).data.id;
+  const a = (await call('POST', '/api/force-elements', { name: 'FE Alpha' })).data.id;
+  const b = (await call('POST', '/api/force-elements', { name: 'FE Bravo' })).data.id;
+  const lamp = (await call('POST', '/api/articles', { article_number: '10000000001', name: 'Zaklamp', norms: { [a]: 5, [b]: 5 } })).data.id;
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: a, quantity: 5 });
+  await call('POST', '/api/actions/receive', { articleId: lamp, locationId: kast, feId: b, quantity: 4 });
+
+  // Norm per force element
+  let art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.perFe.map((f) => [f.fe, f.quantity, f.norm]), [['FE Alpha', 5, 5], ['FE Bravo', 4, 5]]);
+  let dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual(dash.belowNorm.map((x) => [x.fe, x.have, x.norm]), [['FE Bravo', 4, 5]]);
+  assert.strictEqual((await call('GET', '/api/articles?low=1')).data.rows.length, 1);
+  const cmp = (await call('GET', '/api/force-elements/compare')).data;
+  assert.strictEqual(cmp.differences, 1);
+  await call('PUT', `/api/articles/${lamp}`, { norms: { [b]: 4 } });
+  assert.strictEqual((await call('GET', '/api/dashboard')).data.belowNorm.length, 0);
+
+  // Onderweg: niet ontvangen of tellen
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast, feId: a, toFeId: b, quantity: 1 });
+  const out = (await call('GET', '/api/locations')).data.rows.find((l) => l.path === 'Onderweg');
+  assert.strictEqual((await call('POST', '/api/actions/receive', { articleId: lamp, locationId: out.id, feId: a, quantity: 1 })).status, 400);
+  assert.strictEqual((await call('POST', '/api/actions/count', { articleId: lamp, locationId: out.id, feId: b, countedQuantity: 0 })).status, 400);
+  assert.strictEqual((await call('POST', '/api/stocktakes', { locationId: out.id })).status, 400);
+  assert.deepStrictEqual((await call('GET', '/api/locations')).data.rows.find((l) => l.id === kast).fes.sort(), [a, b].sort());
+  dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual([dash.counts.locations, dash.counts.onderweg], [1, 1]);
+
+  // Afgewezen: de afzender (beheerder Alpha) ziet het op het overzicht
+  const ann = (await call('POST', '/api/users', { username: 'anna', password: 'geheim123', role: 'gebruiker', feIds: [a], manages: [a] })).data.id;
+  assert.ok(ann);
+  await call('POST', '/api/actions/reject', { articleId: lamp, feId: b, quantity: 1, note: 'Niet nodig' });
+  await login('anna');
+  dash = (await call('GET', '/api/dashboard')).data;
+  assert.deepStrictEqual(dash.rejected.map((r) => [r.by_fe, r.to_fe, r.note]), [['FE Bravo', 'FE Alpha', 'Afgewezen — Niet nodig']]);
+  // Eigen telling: alleen FE Alpha
+  const tid = (await call('POST', '/api/stocktakes', { name: 'x' })).data.id;
+  assert.strictEqual((await call('GET', `/api/stocktakes/${tid}`)).data.stocktake.fe_id, a);
+
+  // Retour van een ontvanger
+  await call('POST', '/api/actions/issue', { articleId: lamp, fromLocationId: kast, feId: a, quantity: 3, issuedTo: 'Ploeg 1' });
+  art = (await call('GET', `/api/articles/${lamp}`)).data;
+  assert.deepStrictEqual(art.outstanding.map((o) => [o.name, o.quantity, o.fe]), [['Ploeg 1', 3, 'FE Alpha']]);
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'ploeg 1', locationId: kast, feId: a, quantity: 4 })).status, 400, 'niet meer dan in bezit');
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'Ploeg 1', locationId: kast, feId: a, quantity: 2 })).data.quantity, 1);
+  assert.strictEqual((await call('POST', '/api/actions/return', { articleId: lamp, issuedTo: 'Ploeg 1', locationId: out.id, feId: a, quantity: 1 })).status, 400, 'niet op Onderweg');
+  const rc = (await call('GET', '/api/recipients')).data.rows.find((r) => r.name === 'Ploeg 1');
+  const det = rc ? (await call('GET', `/api/recipients/${rc.id}`)).data : null;
+  if (det) assert.deepStrictEqual(det.totals.map((x) => x.quantity), [1]);
+  const m = (await call('GET', `/api/movements?article=${lamp}&limit=1`)).data[0];
+  assert.deepStrictEqual([m.type, m.quantity, m.note], ['retour', 2, 'Retour van Ploeg 1']);
 });

@@ -62,7 +62,9 @@ async function seed(fetchFn) {
   const deviation = { 'FE Bravo|10000400105': -2, 'FE Charlie|10000400044': -1 };
   const ids = {};
   for (const [nr, name, unit, min, serial] of set) {
-    ids[nr] = (await call('POST', '/articles', { article_number: nr, name, unit, min_stock: min, serial_tracked: serial })).id;
+    // Norm per force element: elke set hoort hetzelfde te hebben
+    const per = set.find((x) => x[0] === nr)[5];
+    ids[nr] = (await call('POST', '/articles', { article_number: nr, name, unit, min_stock: 0, serial_tracked: serial, norms: Object.fromEntries(Object.values(fe).map((id) => [id, per])) })).id;
   }
   let sn = 0;
   for (const [feName, places] of Object.entries(slots)) {
@@ -102,6 +104,7 @@ async function seed(fetchFn) {
   const tel = (await call('POST', '/stocktakes', { name: 'Telling Stelling A', locationId: loc['Stelling A'] })).id;
   await call('POST', `/stocktakes/${tel}/count`, { locationId: loc['Stelling A/Plank 1'], articleId: ids['10000400012'], set: 4 });
   await call('POST', `/stocktakes/${tel}/count`, { locationId: loc['Stelling A/Plank 1'], articleId: ids['10000400031'], set: 1 });
+  await call('POST', `/stocktakes/${tel}/count`, { locationId: loc['Stelling A/Plank 1'], done: true });
 }
 
 module.exports = { seed };

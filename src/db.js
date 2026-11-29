@@ -111,6 +111,14 @@ CREATE INDEX IF NOT EXISTS idx_movements_article ON movements(article_id);
 CREATE INDEX IF NOT EXISTS idx_movements_created ON movements(created_at);
 
 -- Ontvangers: personen, ploegen of eenheden waaraan wordt uitgegeven (QR-code P00001)
+-- Norm per force element: hoeveel een set van dit artikel hoort te hebben
+CREATE TABLE IF NOT EXISTS fe_norms (
+  article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+  fe_id      INTEGER NOT NULL REFERENCES force_elements(id) ON DELETE CASCADE,
+  quantity   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (article_id, fe_id)
+);
+
 -- Tellingen (telrondes): producten scannen per plek, verschillen zien en als Excel downloaden
 CREATE TABLE IF NOT EXISTS stocktakes (
   id          INTEGER PRIMARY KEY,
@@ -129,6 +137,7 @@ CREATE TABLE IF NOT EXISTS stocktake_locations (
   location_id  INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
   user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
   at           TEXT NOT NULL DEFAULT (datetime('now')),
+  done         INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (stocktake_id, location_id)
 );
 -- Getelde aantallen (bulk) en gevonden serienummers (quantity 1)
@@ -164,6 +173,7 @@ const columns = (db, table) => db.prepare(`PRAGMA table_info(${table})`).all().m
  * Oudere databases: force element zat op het artikel. Zet het om naar voorraad en serienummers.
  */
 function migrate(db) {
+  if (!columns(db, 'stocktake_locations').includes('done')) db.exec('ALTER TABLE stocktake_locations ADD COLUMN done INTEGER NOT NULL DEFAULT 0');
   if (!columns(db, 'stock').includes('fe_id')) {
     db.exec('BEGIN');
     try {

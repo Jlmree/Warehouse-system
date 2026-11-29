@@ -36,6 +36,7 @@ function list(db) {
 function create(db, { name, locationId, feId, userId, allowed }) {
   return db.tx(() => {
     if (locationId != null) inv.getLocation(db, locationId);
+    if (locationId != null && inv.isOnderweg(db, locationId)) throw bad('"Onderweg" tel je niet: dat ontvangt de beheerder van het force element');
     const fe = feId === undefined || feId === null || feId === '' ? null : inv.feIdOf(db, feId);
     if (fe != null) inv.checkFe(db, allowed, fe);
     const n = String(name || '').trim().slice(0, 100) || `Telling ${new Date().toLocaleDateString('nl-NL')}`;
@@ -56,7 +57,7 @@ function checkOpen(st) {
  * - articleId: aantal +add (standaard 1) of precies set
  * Bij een artikel dat op deze plek in meerdere force elements ligt, zonder feId: { needFe: [...] }.
  */
-function count(db, { id, locationId, articleId, serialItemId, feId, add, set, remove, userId, allowed }) {
+function count(db, { id, locationId, articleId, serialItemId, feId, add, set, remove, done, userId, allowed }) {
   return db.tx(() => {
     const st = get(db, id);
     checkOpen(st);
@@ -64,6 +65,11 @@ function count(db, { id, locationId, articleId, serialItemId, feId, add, set, re
     const loc = inv.getLocation(db, locationId);
     if (!scopeIds(db, st).includes(loc.id)) throw bad(`${loc.name} hoort niet bij deze telling`);
     db.prepare('INSERT OR IGNORE INTO stocktake_locations (stocktake_id, location_id, user_id) VALUES (?, ?, ?)').run(st.id, loc.id, userId ?? null);
+    // "Plek klaar": pas dan telt wat niet gescand is als 0
+    if (done !== undefined && done !== null) {
+      db.prepare("UPDATE stocktake_locations SET done = ?, user_id = ?, at = datetime('now') WHERE stocktake_id = ? AND location_id = ?").run(done ? 1 : 0, userId ?? null, st.id, loc.id);
+      return { done: !!done };
+    }
 
     if (serialItemId) {
       const s = inv.getSerial(db, serialItemId);
@@ -121,7 +127,7 @@ function report(db, id) {
   const ph = ids.map(() => '?').join(',') || 'NULL';
   const feOk = (f) => st.fe_id == null || f === st.fe_id;
   const feN = (f) => (f ? inv.feName(db, f) : '');
-  const visited = new Map(db.prepare(`SELECT x.location_id, x.at, u.display_name AS by FROM stocktake_locations x LEFT JOIN users u ON u.id = x.user_id WHERE x.stocktake_id = ?`)
+  const visited = new Map(db.prepare(`SELECT x.location_id, x.at, x.done, u.display_name AS by FROM stocktake_locations x LEFT JOIN users u ON u.id = x.user_id WHERE x.stocktake_id = ?`)
     .all(st.id).map((r) => [r.location_id, r]));
 
   const rows = new Map();
@@ -141,10 +147,13 @@ function report(db, id) {
   for (const l of db.prepare('SELECT * FROM stocktake_lines WHERE stocktake_id = ? AND serial_item_id IS NULL').all(st.id)) {
     row(l.location_id, l.article_id, l.fe_id).counted += l.quantity;
   }
+  const isDone = (l) => !!visited.get(l)?.done;
   const out = [...rows.values()].map((r) => {
     const seen = visited.has(r.location_id);
-    const diff = seen ? r.counted - r.expected : null;
-    return { ...r, counted: seen ? r.counted : null, diff, status: !seen ? 'niet geteld' : diff === 0 ? 'klopt' : diff > 0 ? 'meer' : 'minder' };
+    if (!seen) return { ...r, counted: null, diff: null, status: 'niet geteld' };
+    if (!isDone(r.location_id)) return { ...r, diff: null, status: 'bezig' };
+    const diff = r.counted - r.expected;
+    return { ...r, diff, status: diff === 0 ? 'klopt' : diff > 0 ? 'meer' : 'minder' };
   }).filter((r) => !(r.expected === 0 && r.counted === 0))
     .sort((x, y) => x.location.localeCompare(y.location, 'nl', { numeric: true }) || String(x.article_number).localeCompare(String(y.article_number)) || x.fe.localeCompare(y.fe));
 
@@ -157,7 +166,7 @@ function report(db, id) {
   for (const s of expected) {
     seenSer.add(s.id);
     const f = found.get(s.id);
-    const status = f === s.location_id ? 'gevonden' : f != null ? 'op andere plek' : visited.has(s.location_id) ? 'niet gevonden' : 'niet geteld';
+    const status = f === s.location_id ? 'gevonden' : f != null ? 'op andere plek' : isDone(s.location_id) ? 'niet gevonden' : visited.has(s.location_id) ? 'bezig' : 'niet geteld';
     sers.push({ serial_item_id: s.id, article_id: s.article_id, article_number: s.article_number, name: s.name, serial_number: s.serial_number, fe: feN(s.fe_id),
       expected_location: paths.get(s.location_id) || '', found_location: f != null ? paths.get(f) || '' : '', status });
   }
@@ -171,7 +180,7 @@ function report(db, id) {
   }
   sers.sort((x, y) => String(x.article_number).localeCompare(String(y.article_number)) || x.serial_number.localeCompare(y.serial_number, 'nl', { numeric: true }));
 
-  const locs = ids.map((l) => ({ id: l, path: paths.get(l) || '?', visited: visited.has(l), at: visited.get(l)?.at || null, by: visited.get(l)?.by || null }))
+  const locs = ids.map((l) => ({ id: l, path: paths.get(l) || '?', visited: visited.has(l), done: isDone(l), at: visited.get(l)?.at || null, by: visited.get(l)?.by || null }))
     .sort((x, y) => x.path.localeCompare(y.path, 'nl', { numeric: true }));
   const by = db.prepare('SELECT display_name FROM users WHERE id = ?').get(st.created_by)?.display_name || '';
   const n = (f) => out.filter(f).length;
@@ -181,7 +190,7 @@ function report(db, id) {
     rows: out,
     serials: sers,
     summary: {
-      locations: locs.length, visited: locs.filter((l) => l.visited).length,
+      locations: locs.length, visited: locs.filter((l) => l.done).length, busy: locs.filter((l) => l.visited && !l.done).length,
       ok: n((r) => r.status === 'klopt'), more: n((r) => r.status === 'meer'), less: n((r) => r.status === 'minder'), notCounted: n((r) => r.status === 'niet geteld'),
       serialsFound: sers.filter((s) => s.status === 'gevonden').length,
       serialsMissing: sers.filter((s) => s.status === 'niet gevonden').length,
@@ -251,7 +260,7 @@ async function workbook(db, id) {
     ws.views = [{ state: 'frozen', ySplit: 1 }];
     ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: ws.columnCount } };
   };
-  const color = { klopt: 'FFDCFCE7', meer: 'FFFEF3C7', minder: 'FFFEE2E2', 'niet geteld': 'FFF3F4F6', gevonden: 'FFDCFCE7', 'niet gevonden': 'FFFEE2E2', 'op andere plek': 'FFFEF3C7', 'extra gevonden': 'FFFEF3C7' };
+  const color = { bezig: 'FFE0F2FE', klopt: 'FFDCFCE7', meer: 'FFFEF3C7', minder: 'FFFEE2E2', 'niet geteld': 'FFF3F4F6', gevonden: 'FFDCFCE7', 'niet gevonden': 'FFFEE2E2', 'op andere plek': 'FFFEF3C7', 'extra gevonden': 'FFFEF3C7' };
   const paint = (rowObj, status, col) => { if (color[status]) rowObj.getCell(col).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: color[status] } }; };
 
   const ws = wb.addWorksheet('Telling');
@@ -285,11 +294,11 @@ async function workbook(db, id) {
   const ws3 = wb.addWorksheet('Plekken');
   ws3.columns = [
     { header: 'Locatie', key: 'path', width: 36 },
-    { header: 'Geteld', key: 'v', width: 9 },
+    { header: 'Geteld', key: 'v', width: 12 },
     { header: 'Door', key: 'by', width: 20 },
     { header: 'Tijd', key: 'at', width: 20 },
   ];
-  for (const l of rep.locations) ws3.addRow({ ...l, v: l.visited ? 'ja' : 'nee' });
+  for (const l of rep.locations) ws3.addRow({ ...l, v: l.done ? 'klaar' : l.visited ? 'bezig' : 'nee' });
   header(ws3);
 
   const ws4 = wb.addWorksheet('Info');
@@ -297,7 +306,7 @@ async function workbook(db, id) {
   const s = rep.summary;
   for (const [k, v] of [
     ['Bereik', st.scope], ['Gestart door', st.created_by_name], ['Gestart op', st.created_at], ['Status', st.status], ['Afgesloten op', st.closed_at || ''],
-    ['Plekken geteld', `${s.visited} van ${s.locations}`], ['Regels klopt', s.ok], ['Regels meer', s.more], ['Regels minder', s.less], ['Regels niet geteld', s.notCounted],
+    ['Plekken klaar', `${s.visited} van ${s.locations}${s.busy ? ` (${s.busy} bezig)` : ''}`], ['Regels klopt', s.ok], ['Regels meer', s.more], ['Regels minder', s.less], ['Regels niet geteld', s.notCounted],
     ['Serienummers gevonden', s.serialsFound], ['Serienummers niet gevonden', s.serialsMissing], ['Serienummers op andere plek', s.serialsOther],
   ]) ws4.addRow({ k, v });
   ws4.getRow(1).font = { bold: true };

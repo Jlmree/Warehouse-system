@@ -112,6 +112,7 @@ function receive(db, { articleId, locationId, feId, quantity, serials, note, use
   return db.tx(() => {
     const a = getArticle(db, articleId);
     getLocation(db, locationId);
+    notOnderweg(db, locationId);
     const fe = feIdOf(db, feId);
     checkFe(db, allowed, fe);
     if (a.serial_tracked) {
@@ -123,7 +124,8 @@ function receive(db, { articleId, locationId, feId, quantity, serials, note, use
         if (existing) {
           if (existing.status === 'op_voorraad') throw bad(`Serienummer ${sn} is al op voorraad`);
           db.prepare("UPDATE serial_items SET status = 'op_voorraad', location_id = ?, fe_id = ?, issued_to = '' WHERE id = ?").run(locationId, fe, existing.id);
-          logMovement(db, { userId, type: 'retour', articleId: a.id, serialItemId: existing.id, toLocationId: locationId, quantity: 1, feId: fe, note });
+          logMovement(db, { userId, type: 'retour', articleId: a.id, serialItemId: existing.id, toLocationId: locationId, quantity: 1, feId: fe, issuedTo: existing.issued_to,
+            note: [existing.issued_to && `Retour van ${existing.issued_to}`, note].filter(Boolean).join(' — ') });
           ids.push(existing.id);
         } else {
           const id = createSerial(db, a.id, sn, locationId, fe);
@@ -269,6 +271,49 @@ function reject(db, { articleId, serialItemId, feId, quantity, note, userId, may
   });
 }
 
+/** Ligt deze plek op (of onder) "Onderweg"? Daar komt alleen iets via Uitgeven aan een force element. */
+function isOnderweg(db, locationId) {
+  const out = db.prepare('SELECT id FROM locations WHERE parent_id IS NULL AND name = ? COLLATE NOCASE').get(ISSUED_LOCATION);
+  return !!out && descendantIds(db, out.id).includes(Number(locationId));
+}
+function notOnderweg(db, locationId) {
+  if (isOnderweg(db, locationId)) throw bad('Op "Onderweg" kun je niets ontvangen of tellen: daar komt het alleen via Uitgeven aan een force element');
+}
+
+/**
+ * Retour van een ontvanger (zonder serienummer): het gaat terug op voorraad en van de lijst "in bezit" van die ontvanger af.
+ * { articleId, issuedTo, locationId, feId, quantity }
+ */
+function giveBack(db, { articleId, issuedTo, locationId, feId, quantity, note, userId, allowed }) {
+  return db.tx(() => {
+    const a = getArticle(db, articleId);
+    if (a.serial_tracked) throw bad('Bij serienummers: ontvang het serienummer, dan komt het vanzelf retour');
+    const who = String(issuedTo || '').trim();
+    if (!who) throw bad('Van wie komt het terug?');
+    getLocation(db, locationId);
+    notOnderweg(db, locationId);
+    const fe = feIdOf(db, feId);
+    checkFe(db, allowed, fe);
+    const qty = int(quantity, 'Aantal', { min: 1 });
+    const open = outstanding(db, a.id).find((o) => o.name.toLowerCase() === who.toLowerCase());
+    const have = open ? open.quantity : 0;
+    if (qty > have) throw bad(have ? `${who} heeft er maar ${have} in bezit` : `${who} heeft niets van dit artikel in bezit`);
+    setStock(db, a.id, locationId, fe, stockQty(db, a.id, locationId, fe) + qty);
+    logMovement(db, { userId, type: 'retour', articleId: a.id, toLocationId: locationId, quantity: qty, feId: fe, issuedTo: open.name, note: [`Retour van ${open.name}`, note].filter(Boolean).join(' — ') });
+    return { quantity: have - qty };
+  });
+}
+
+/** Wie heeft nog iets van dit artikel in bezit (uitgegeven zonder serienummer, min retour)? Met het force element van de laatste uitgifte. */
+function outstanding(db, articleId) {
+  return db.prepare(`SELECT issued_to AS name,
+      SUM(CASE WHEN type = 'uitgifte' THEN quantity ELSE -quantity END) AS quantity,
+      (SELECT m2.fe_id FROM movements m2 WHERE m2.article_id = m.article_id AND m2.type = 'uitgifte' AND m2.issued_to = m.issued_to COLLATE NOCASE ORDER BY m2.id DESC LIMIT 1) AS fe_id
+    FROM movements m WHERE article_id = ? AND serial_item_id IS NULL AND to_fe_id IS NULL AND issued_to != '' AND type IN ('uitgifte','retour')
+    GROUP BY issued_to COLLATE NOCASE HAVING SUM(CASE WHEN type = 'uitgifte' THEN quantity ELSE -quantity END) > 0
+    ORDER BY name`).all(articleId);
+}
+
 /** De plek "Onderweg" (bovenste niveau): uitgegeven aan een ander force element, nog niet ontvangen door de beheerder daarvan. */
 const ISSUED_LOCATION = 'Onderweg';
 function issuedLocation(db) {
@@ -285,6 +330,7 @@ function count(db, { articleId, locationId, feId, countedQuantity, note, userId,
     const a = getArticle(db, articleId);
     if (a.serial_tracked) throw bad('Tellen werkt per aantal; artikelen met serienummer controleer je per stuk');
     getLocation(db, locationId);
+    notOnderweg(db, locationId);
     const fe = feIdOf(db, feId);
     checkFe(db, allowed, fe);
     const counted = int(countedQuantity, 'Getelde aantal', { min: 0 });
@@ -383,7 +429,7 @@ function resolveCode(db, raw) {
 }
 
 module.exports = {
-  reject,
+  reject, giveBack, outstanding, isOnderweg,
   HttpError, bad, notFound, int,
   getArticle, getLocation, getSerial, createSerial, logMovement, stockQty, setStock,
   feName, feIdOf, feByName, checkFe,

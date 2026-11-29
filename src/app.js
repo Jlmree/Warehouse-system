@@ -83,8 +83,18 @@ function createApp(db) {
   const userFes = db.prepare('SELECT fe_id FROM user_force_elements WHERE user_id = ?');
   r.get('/users', admin, (_req, res) => {
     res.json(db.prepare('SELECT id, username, display_name, role, active, created_at FROM users ORDER BY username').all()
-      .map((u) => ({ ...u, fes: userFes.all(u.id).map((x) => x.fe_id) })));
+      .map((u) => ({ ...u, fes: userFes.all(u.id).map((x) => x.fe_id), manages: db.prepare('SELECT id FROM force_elements WHERE manager_id = ?').all(u.id).map((x) => x.id) })));
   });
+
+  /** Maak een gebruiker beheerder van deze force elements (elk force element heeft er één). */
+  function setUserManages(userId, role, feIds) {
+    if (!Array.isArray(feIds)) return;
+    const ids = [...new Set(feIds.map(Number).filter(Boolean))];
+    if (ids.length && role === 'lezer') throw inv.bad('Een lezer kan geen beheerder van een force element zijn');
+    for (const id of ids) inv.feIdOf(db, id);
+    db.prepare('UPDATE force_elements SET manager_id = NULL WHERE manager_id = ?').run(userId);
+    for (const id of ids) db.prepare('UPDATE force_elements SET manager_id = ? WHERE id = ?').run(userId, id);
+  }
 
   /** Zet de force elements waarin een gebruiker mag werken (leeg = alle). */
   function setUserFes(userId, feIds) {
@@ -107,6 +117,7 @@ function createApp(db) {
     const id = db.prepare('INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)')
       .run(username, str(req.body.displayName, 80) || username, auth.hashPassword(pw), role).lastInsertRowid;
     setUserFes(Number(id), req.body.feIds);
+    setUserManages(Number(id), role, req.body.manages);
     res.json({ id: Number(id) });
   });
 
@@ -124,16 +135,20 @@ function createApp(db) {
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(auth.hashPassword(String(req.body.password)), u.id);
     }
     setUserFes(u.id, req.body.feIds);
+    setUserManages(u.id, role, req.body.manages);
+    if (role === 'lezer') db.prepare('UPDATE force_elements SET manager_id = NULL WHERE manager_id = ?').run(u.id);
     if (!active || req.body.password) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
     res.json({ ok: true });
   });
 
   // ------------------------------------------------------------ overzicht
-  r.get('/dashboard', lezer, (_req, res) => {
+  r.get('/dashboard', lezer, (req, res) => {
     const paths = inv.locationPaths(db);
     const counts = {
       articles: db.prepare('SELECT COUNT(*) n FROM articles').get().n,
-      locations: db.prepare('SELECT COUNT(*) n FROM locations').get().n,
+      locations: db.prepare(`SELECT COUNT(*) n FROM locations WHERE NOT (parent_id IS NULL AND name = '${inv.ISSUED_LOCATION}')`).get().n,
+      onderweg: db.prepare(`SELECT COALESCE(SUM(st.quantity),0) n FROM stock st JOIN locations l ON l.id = st.location_id WHERE l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}'`).get().n
+        + db.prepare(`SELECT COUNT(*) n FROM serial_items s JOIN locations l ON l.id = s.location_id WHERE s.status = 'op_voorraad' AND l.parent_id IS NULL AND l.name = '${inv.ISSUED_LOCATION}'`).get().n,
       bulkUnits: db.prepare('SELECT COALESCE(SUM(quantity),0) n FROM stock').get().n,
       serialsInStock: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'op_voorraad'").get().n,
       serialsIssued: db.prepare("SELECT COUNT(*) n FROM serial_items WHERE status = 'uitgegeven'").get().n,
@@ -141,7 +156,19 @@ function createApp(db) {
     const low = db.prepare(`SELECT * FROM (SELECT a.id, a.article_number, a.name, a.min_stock, ${inv.TOTAL_SQL} AS total
       FROM articles a WHERE a.min_stock > 0) WHERE total < min_stock ORDER BY (total * 1.0 / min_stock), article_number LIMIT 100`).all();
     const recent = movementsQuery({ limit: 15 }).map((m) => withPaths(m, paths));
-    res.json({ counts, low, recent });
+    // Onder de norm, per force element
+    const fen = feNames();
+    const belowNorm = normStatus().filter((x) => x.have < x.norm).map((x) => ({ ...x, fe: fen.get(x.fe_id) || '' }))
+      .sort((x, y) => x.fe.localeCompare(y.fe, 'nl', { numeric: true }) || (x.have / x.norm) - (y.have / y.norm));
+    // Afgewezen zendingen (14 dagen) voor de force elements van deze gebruiker (magazijnbeheerder: alle)
+    const mine = isBoss(req) ? null : new Set([...(req.user.managedFes || []), ...(req.user.fes || [])]);
+    const rejected = db.prepare(`SELECT m.id, m.created_at, m.quantity, m.fe_id, m.to_fe_id, m.note, m.to_location_id, a.id AS article_id, a.article_number, a.name, s.serial_number,
+        COALESCE(NULLIF(u.display_name, ''), u.username) AS username
+      FROM movements m JOIN articles a ON a.id = m.article_id LEFT JOIN serial_items s ON s.id = m.serial_item_id LEFT JOIN users u ON u.id = m.user_id
+      WHERE m.type = 'verplaatsing' AND m.note LIKE 'Afgewezen%' AND m.created_at >= datetime('now', '-14 days') ORDER BY m.id DESC LIMIT 30`).all()
+      .filter((m) => !mine || mine.has(m.to_fe_id))
+      .map((m) => ({ ...m, by_fe: fen.get(m.fe_id) || '', to_fe: fen.get(m.to_fe_id) || '', location: paths.get(m.to_location_id) || '' }));
+    res.json({ counts, low, belowNorm, rejected, recent });
   });
 
   // ------------------------------------------------------------ artikelen
@@ -252,9 +279,11 @@ function createApp(db) {
         FROM stock st JOIN articles a ON a.id = st.article_id WHERE st.location_id = ? AND st.fe_id = ? AND st.quantity > 0 ORDER BY a.article_number`).all(fe.id, out.id, fe.id) : [];
       return p;
     }
-    p.totals = db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit, SUM(m.quantity) AS quantity, MAX(m.created_at) AS last FROM movements m
-      JOIN articles a ON a.id = m.article_id WHERE m.type = 'uitgifte' AND m.issued_to = ? COLLATE NOCASE AND m.serial_item_id IS NULL
-      GROUP BY a.id ORDER BY last DESC`).all(p.name);
+    // In bezit zonder serienummer: uitgegeven min retour
+    p.totals = db.prepare(`SELECT a.id AS article_id, a.article_number, a.name, a.unit,
+        SUM(CASE WHEN m.type = 'uitgifte' THEN m.quantity ELSE -m.quantity END) AS quantity, MAX(m.created_at) AS last FROM movements m
+      JOIN articles a ON a.id = m.article_id WHERE m.type IN ('uitgifte','retour') AND m.issued_to = ? COLLATE NOCASE AND m.serial_item_id IS NULL AND m.to_fe_id IS NULL
+      GROUP BY a.id HAVING quantity > 0 ORDER BY last DESC`).all(p.name);
     return p;
   };
   r.get('/recipients', lezer, (_req, res) => {
@@ -312,6 +341,14 @@ function createApp(db) {
    * Vergelijk force elements: per artikel het aantal in elk gekozen force element.
    * ids=1,2,3 (leeg = alle). Alleen artikelen die in minstens één ervan voorkomen.
    */
+  /** Per (artikel, force element) met een norm: wat er is (alle plekken, ook Onderweg) tegenover de norm. */
+  function normStatus() {
+    return db.prepare(`SELECT n.article_id, n.fe_id, n.quantity AS norm, a.article_number, a.name, a.unit,
+        (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = n.article_id AND st.fe_id = n.fe_id)
+        + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = n.article_id AND s.fe_id = n.fe_id AND s.status = 'op_voorraad') AS have
+      FROM fe_norms n JOIN articles a ON a.id = n.article_id WHERE n.quantity > 0`).all();
+  }
+
   r.get('/force-elements/compare', lezer, (req, res) => {
     let fes = db.prepare('SELECT id, name FROM force_elements').all();
     const ids = String(req.query.ids || '').split(',').map(Number).filter(Boolean);
@@ -326,14 +363,22 @@ function createApp(db) {
     };
     for (const x of db.prepare('SELECT article_id, fe_id, SUM(quantity) q FROM stock GROUP BY article_id, fe_id').all()) addQ(x.article_id, x.fe_id, x.q);
     for (const x of db.prepare("SELECT article_id, fe_id, COUNT(*) q FROM serial_items WHERE status = 'op_voorraad' GROUP BY article_id, fe_id").all()) addQ(x.article_id, x.fe_id, x.q);
+    const norms = new Map();
+    for (const n of db.prepare('SELECT article_id, fe_id, quantity FROM fe_norms WHERE quantity > 0').all()) {
+      if (!norms.has(n.article_id)) norms.set(n.article_id, {});
+      norms.get(n.article_id)[n.fe_id] = n.quantity;
+    }
     const arts = db.prepare('SELECT id, code, article_number, name, unit, serial_tracked FROM articles').all();
-    const rows = arts.filter((a) => per.has(a.id)).map((a) => {
-      const q = {};
-      for (const f of fes) q[f.id] = per.get(a.id)[f.id] || 0;
+    const rows = arts.filter((a) => per.has(a.id) || norms.has(a.id)).map((a) => {
+      const q = {}; const norm = {};
+      for (const f of fes) { q[f.id] = per.get(a.id)?.[f.id] || 0; norm[f.id] = norms.get(a.id)?.[f.id] ?? null; }
       const vals = Object.values(q);
-      return { ...a, q, max: Math.max(...vals), min: Math.min(...vals) };
-    }).sort((x, y) => x.article_number.localeCompare(y.article_number, 'nl', { numeric: true }));
-    res.json({ fes, rows, differences: rows.filter((x) => x.max !== x.min).length });
+      // Verschil: tegenover de norm als die er is, anders tegenover het hoogste aantal
+      const short = fes.some((f) => (norm[f.id] != null ? q[f.id] !== norm[f.id] : q[f.id] !== Math.max(...vals)));
+      return { ...a, q, norm, max: Math.max(...vals), min: Math.min(...vals), diff: short };
+    }).filter((x) => fes.some((f) => x.q[f.id] || x.norm[f.id]))
+      .sort((x, y) => x.article_number.localeCompare(y.article_number, 'nl', { numeric: true }));
+    res.json({ fes, rows, differences: rows.filter((x) => x.diff).length });
   });
 
   r.get('/articles', lezer, (req, res) => {
@@ -363,7 +408,10 @@ function createApp(db) {
       (SELECT COUNT(*) FROM stock st WHERE st.article_id = a.id) + (SELECT COUNT(DISTINCT location_id) FROM serial_items s WHERE s.article_id = a.id AND s.status = 'op_voorraad') AS location_count
       FROM articles a ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
     sql = sql.replace(/LIKE \?/g, "LIKE ? ESCAPE '\\'");
-    if (req.query.low === '1') sql = `SELECT * FROM (${sql}) WHERE min_stock > 0 AND total < min_stock`;
+    if (req.query.low === '1') {
+      sql = `SELECT * FROM (${sql}) x WHERE (min_stock > 0 AND total < min_stock) OR EXISTS (SELECT 1 FROM fe_norms n WHERE n.article_id = x.id AND n.quantity > 0 AND n.quantity >
+        (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.article_id = n.article_id AND st.fe_id = n.fe_id) + (SELECT COUNT(*) FROM serial_items s WHERE s.article_id = n.article_id AND s.fe_id = n.fe_id AND s.status = 'op_voorraad'))`;
+    }
     const total = db.prepare(`SELECT COUNT(*) n FROM (${sql})`).get(...params).n;
     const limit = Math.min(500, Number(req.query.limit) || 100);
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -399,8 +447,12 @@ function createApp(db) {
     // Totaal per force element
     const perFe = new Map();
     for (const s of a.stock) perFe.set(s.fe_id, (perFe.get(s.fe_id) || 0) + s.quantity);
-    a.perFe = [...perFe].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }))
+    const normOf = new Map(db.prepare('SELECT fe_id, quantity FROM fe_norms WHERE article_id = ?').all(a.id).map((n) => [n.fe_id, n.quantity]));
+    for (const f of normOf.keys()) if (!perFe.has(f)) perFe.set(f, 0);
+    a.perFe = [...perFe].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity, norm: normOf.get(fe_id) ?? null }))
       .sort((x, y) => (x.fe || '~').localeCompare(y.fe || '~', 'nl', { numeric: true }));
+    a.norms = [...normOf].map(([fe_id, quantity]) => ({ fe_id, fe: fen.get(fe_id) || '', quantity }));
+    a.outstanding = a.serial_tracked ? [] : inv.outstanding(db, a.id).map((o) => ({ ...o, fe: fen.get(o.fe_id) || '' }));
     return a;
   }
 
@@ -420,6 +472,18 @@ function createApp(db) {
     return f;
   }
 
+  /** norms: { feId: aantal } — 0 of leeg = geen norm. */
+  function saveNorms(articleId, norms) {
+    if (!norms || typeof norms !== 'object') return;
+    for (const [k, v] of Object.entries(norms)) {
+      const fe = inv.feIdOf(db, k);
+      if (!fe) continue;
+      const q = v === '' || v == null ? 0 : inv.int(v, 'Norm');
+      if (q > 0) db.prepare('INSERT INTO fe_norms (article_id, fe_id, quantity) VALUES (?, ?, ?) ON CONFLICT (article_id, fe_id) DO UPDATE SET quantity = excluded.quantity').run(articleId, fe, q);
+      else db.prepare('DELETE FROM fe_norms WHERE article_id = ? AND fe_id = ?').run(articleId, fe);
+    }
+  }
+
   r.post('/articles', beheerder, (req, res) => {
     const f = articleFields(req.body);
     if (db.prepare('SELECT 1 FROM articles WHERE article_number = ?').get(f.article_number)) throw inv.bad('Artikelnummer bestaat al');
@@ -427,6 +491,7 @@ function createApp(db) {
       const nid = Number(db.prepare(`INSERT INTO articles (article_number, name, description, unit, min_stock, serial_tracked)
         VALUES (?, ?, ?, ?, ?, ?)`).run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked).lastInsertRowid);
       db.assignCode('articles', nid);
+      saveNorms(nid, req.body.norms);
       return nid;
     });
     res.json({ id });
@@ -445,8 +510,11 @@ function createApp(db) {
         ? 'Er ligt nog bulkvoorraad van dit artikel; geef die eerst uit of tel naar 0 voordat je serienummers aanzet'
         : 'Dit artikel heeft al serienummers; je kunt het niet terugzetten naar bulk');
     }
-    db.prepare(`UPDATE articles SET article_number = ?, name = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
-      .run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+    db.tx(() => {
+      db.prepare(`UPDATE articles SET article_number = ?, name = ?, description = ?, unit = ?, min_stock = ?, serial_tracked = ? WHERE id = ?`)
+        .run(f.article_number, f.name, f.description, f.unit, f.min_stock, f.serial_tracked, a.id);
+      saveNorms(a.id, req.body.norms);
+    });
     res.json({ ok: true });
   });
 
@@ -490,8 +558,10 @@ function createApp(db) {
       (SELECT COUNT(*) FROM stock st WHERE st.location_id = l.id) AS bulk_lines,
       (SELECT COALESCE(SUM(quantity),0) FROM stock st WHERE st.location_id = l.id) AS bulk_units,
       (SELECT COUNT(*) FROM serial_items s WHERE s.location_id = l.id AND s.status = 'op_voorraad') AS serial_count,
-      (SELECT COUNT(*) FROM locations c WHERE c.parent_id = l.id) AS child_count
-      FROM locations l`).all().map((l) => ({ ...l, path: paths.get(l.id) }));
+      (SELECT COUNT(*) FROM locations c WHERE c.parent_id = l.id) AS child_count,
+      (SELECT GROUP_CONCAT(fe_id) FROM (SELECT fe_id FROM stock WHERE location_id = l.id AND quantity > 0
+         UNION SELECT fe_id FROM serial_items WHERE location_id = l.id AND status = 'op_voorraad')) AS fe_list
+      FROM locations l`).all().map(({ fe_list: fl, ...l }) => ({ ...l, path: paths.get(l.id), fes: fl ? String(fl).split(',').map(Number) : [] }));
     rows.sort((a, b) => a.path.localeCompare(b.path, 'nl', { numeric: true }));
     res.json({ types: LOCATION_TYPES, rows });
   });
@@ -668,8 +738,16 @@ function createApp(db) {
   r.post('/actions/receive', gebruiker, (req, res) => res.json(inv.receive(db, body(req))));
   r.post('/actions/move', gebruiker, (req, res) => res.json(inv.move(db, body(req))));
   r.post('/actions/issue', gebruiker, (req, res) => res.json(inv.issue(db, body(req))));
+  r.post('/actions/return', gebruiker, (req, res) => res.json(inv.giveBack(db, body(req))));
   r.post('/actions/reject', gebruiker, (req, res) => res.json(inv.reject(db, body(req))));
-  r.post('/actions/count', gebruiker, (req, res) => res.json(inv.count(db, body(req))));
+  // Direct tellen (voorraad meteen aanpassen): magazijnbeheerder, of de beheerder van dat force element. Anderen gebruiken Tellingen.
+  r.post('/actions/count', gebruiker, (req, res) => {
+    const fe = inv.feIdOf(db, req.body.feId);
+    if (!isBoss(req) && !(req.user.managedFes || []).includes(fe)) {
+      throw new inv.HttpError(403, 'Direct tellen mag alleen de magazijnbeheerder of de beheerder van dit force element. Gebruik Tellingen: daar keurt de beheerder de verschillen goed.');
+    }
+    res.json(inv.count(db, body(req)));
+  });
 
   // ------------------------------------------------------------ historie
   function movementsQuery({ article, location, type, user, fe, issued, limit = 100, offset = 0 }) {
@@ -726,12 +804,19 @@ function createApp(db) {
 
   // ------------------------------------------------------------ tellingen (telrondes)
   r.get('/stocktakes', lezer, (_req, res) => res.json({ rows: stocktake.list(db) }));
-  r.post('/stocktakes', gebruiker, (req, res) => res.json(stocktake.create(db, {
-    name: str(req.body.name, 100), locationId: idOrNull(req.body.locationId), feId: req.body.feId, userId: req.user.id, allowed: req.allowedFes })));
+  r.post('/stocktakes', gebruiker, (req, res) => {
+    let feId = req.body.feId;
+    // Wie maar in bepaalde force elements mag werken, telt alleen een eigen force element
+    if ((feId === undefined || feId === null || feId === '') && req.allowedFes) {
+      if (req.allowedFes.size !== 1) throw inv.bad('Kies welk force element je telt');
+      [feId] = req.allowedFes;
+    }
+    res.json(stocktake.create(db, { name: str(req.body.name, 100), locationId: idOrNull(req.body.locationId), feId, userId: req.user.id, allowed: req.allowedFes }));
+  });
   r.get('/stocktakes/:id', lezer, (req, res) => res.json(stocktake.report(db, req.params.id)));
   r.post('/stocktakes/:id/count', gebruiker, (req, res) => res.json(stocktake.count(db, {
     id: req.params.id, locationId: idOrNull(req.body.locationId), articleId: idOrNull(req.body.articleId), serialItemId: idOrNull(req.body.serialItemId),
-    feId: req.body.feId, add: req.body.add, set: req.body.set, remove: !!req.body.remove, userId: req.user.id, allowed: req.allowedFes })));
+    feId: req.body.feId, add: req.body.add, set: req.body.set, remove: !!req.body.remove, done: req.body.done, userId: req.user.id, allowed: req.allowedFes })));
   r.post('/stocktakes/:id/close', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'afgesloten')));
   r.post('/stocktakes/:id/reopen', gebruiker, (req, res) => res.json(stocktake.setStatus(db, req.params.id, 'open')));
   r.post('/stocktakes/:id/apply', beheerder, (req, res) => res.json(stocktake.apply(db, req.params.id, { userId: req.user.id })));
